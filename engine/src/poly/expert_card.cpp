@@ -83,9 +83,9 @@ bool ExpertCard::put(const Layer& L, int il, int e, size_t slot_bytes) {
     OnDevice on(device_);
     uint8_t* s = arena_ + used_;
     const size_t x = (size_t) e;
-    ck(cudaMemcpy(s, L.exp_gate + x * L.gu_stride, L.gu_bytes, cudaMemcpyHostToDevice), "--expert-gpu experts");
-    ck(cudaMemcpy(s + L.gu_bytes, L.exp_up + x * L.u_stride, L.u_bytes, cudaMemcpyHostToDevice), "--expert-gpu experts");
-    ck(cudaMemcpy(s + L.gu2(), L.exp_down + x * L.d_bytes, L.d_bytes, cudaMemcpyHostToDevice), "--expert-gpu experts");
+    ck(cudaMemcpy(s, L.gate_at(x), L.gu_of(x), cudaMemcpyHostToDevice), "--expert-gpu experts");
+    ck(cudaMemcpy(s + L.up_in(x), L.up_at(x), L.u_of(x), cudaMemcpyHostToDevice), "--expert-gpu experts");
+    ck(cudaMemcpy(s + L.down_in(x), L.down_at(x), L.d_of(x), cudaMemcpyHostToDevice), "--expert-gpu experts");
     used_ += slot_bytes;
     slots_[(size_t) il * (size_t) n_expert_ + x] = s;
     ++held_;

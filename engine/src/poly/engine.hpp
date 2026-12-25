@@ -19,6 +19,7 @@
 #endif
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
+#include "fork/ckpt_ring.hpp"
 #include "cuda_agg_defer_save.hpp"
 #include "cuda_moe_agg.hpp"
 #include "cuda_step_r64.hpp"
@@ -424,6 +425,7 @@ struct Layer {
     size_t u_bytes = 0, u_stride = 0;
     bool mixed() const { return u_type != gu_type; }
     size_t gu2() const { return gu_bytes + u_bytes; }   ///< an expert's gate and up: where its down starts in a slot
+#include "fork/layer_fork.inc"
     /// True when each expert's gate and up weights are contiguous in one interleaved tensor (ffn_gate_up_exps.weight).
     bool fused_gate_up() const noexcept {
         return exp_gate != nullptr && gu_bytes > 0 && u_bytes > 0 && exp_up == exp_gate + gu_bytes &&
@@ -2611,7 +2613,7 @@ protected:
         (void) last;
 #endif
     }
-    uint8_t* mirror_take(int il);             ///< a spare slot of the layer's size, or null
+    uint8_t* mirror_take(int il, int e);      ///< a spare slot of the expert's size, or null
     void lock_queue(int il, int e);           ///< Options::lock_experts: for lock_loop() to copy into the mirror
     void lock_loop();
     void lock_settle();                       ///< the copies lock_loop() has made, the mirror's now
@@ -3297,7 +3299,7 @@ protected:
     /// first call), cut from the cache where the card has not that much free.  end_read() gives every one back
     /// (lend_give()).  False where it cannot be mapped (no VMM, split cards, a full card).
     bool lend_map(Mapped& m, size_t bytes, size_t most, const char* what);
-    void lend_give();
+    size_t lend_give(bool grow = true);   ///< grow false: the bytes the cache would grow by, for end_read()'s one grow
     std::vector<Mapped*> lent_maps_;
     size_t lend_cut_ = 0;
     HostResBuffer h_res_buf_; ///< read()'s host residual rows: pinned first, pageable fallback when pinning fails
@@ -4367,6 +4369,7 @@ protected:
     bool row_ring_failed_ = false;
     size_t row_ring_stage_override_ = 0;
 
+#include "fork/engine_fork.inc"
 private:
     struct KvReclaimScope;
     struct ActiveProtectScope;

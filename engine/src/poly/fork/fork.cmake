@@ -31,4 +31,5 @@ macro(strata_poly_fork_attach)
 endmacro()
 
 # what every target built from engine.cpp gets beside it
-set(STRATA_POLY_FORK_ENGINE_SOURCES src/poly/fork/ckpt_ring.cpp)
+set(STRATA_POLY_FORK_ENGINE_SOURCES src/poly/fork/ckpt_ring.cpp src/poly/fork/engine_fork.cpp
+                                     src/poly/exl3/engine_exl3.cpp)
