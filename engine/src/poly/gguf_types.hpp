@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "exl3/exl3_format.hpp"
 #include "strata/quant/act.hpp"
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/fp16.hpp"
@@ -18,10 +19,13 @@ constexpr uint32_t kTypeF16 = 1, kTypeQ4_0 = 2, kTypeNVFP4 = 40;   // (kTypeF32 
 
 /// Bytes of a block of the type and the values it holds; 0 for a type the table does not know.
 inline size_t type_block_bytes(uint32_t type) {
+    namespace X = strata::kernels::exl3;   // EXL3 matrices (200 + K2): poly's own, not the quant table's
+    if (X::gguf_type((int) type)) return X::gguf_block_bytes(X::gguf_K2((int) type));
     const strata::quant::TypeInfo* t = strata::quant::type_info((int) type);
     return t ? t->bytes : 0;
 }
 inline int type_block_values(uint32_t type) {
+    if (strata::kernels::exl3::gguf_type((int) type)) return 256;
     const strata::quant::TypeInfo* t = strata::quant::type_info((int) type);
     return t ? t->blck : 0;
 }

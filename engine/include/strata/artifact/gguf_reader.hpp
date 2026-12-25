@@ -130,8 +130,8 @@ inline const char* ggml_type_name(uint32_t t) {
         return "TQP6";
     case 149:
         return "TQP7";
-    default:
-        return "?";
+    default:   // EXL3 matrices (strata-poly's exl3/exl3_format.hpp): 200 + the rate in half bits
+        return t >= 202 && t <= 216 ? "EXL3" : "?";
     }
 }
 
@@ -280,6 +280,11 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         bytes = 58;
         return true;
     default:
+        if (t >= 202 && t <= 216) {   // EXL3: half a 16 x 16 trellis tile, 8 K2 bytes + 1 byte of suh / svh (rows of
+            elems = 128;              // any multiple of 128, as the kernels take; the bytes of 256-value blocks)
+            bytes = 8 * ((int) t - 200) + 1;
+            return true;
+        }
         return false;
     }
 }
