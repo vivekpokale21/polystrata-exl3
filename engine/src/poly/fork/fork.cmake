@@ -5,6 +5,17 @@ include(${CMAKE_CURRENT_LIST_DIR}/../exl3/exl3.cmake)
 
 macro(strata_poly_fork_attach)
   strata_poly_exl3_attach()
+  get_directory_property(_strata_fork_targets BUILDSYSTEM_TARGETS)
+  foreach(_t IN LISTS _strata_fork_targets)
+    get_target_property(_srcs ${_t} SOURCES)
+    set(_at -1)
+    if(_srcs)
+      list(FIND _srcs "src/poly/engine.cpp" _at)
+    endif()
+    if(_at GREATER -1)
+      target_sources(${_t} PRIVATE ${STRATA_POLY_FORK_ENGINE_SOURCES})
+    endif()
+  endforeach()
   if(TARGET poly_qwen4_test AND STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
     # its planes norm and BF16 residual tests quantize through prefill_q8
     target_sources(poly_qwen4_test PRIVATE src/poly/prefill_q8_gemm.cu)
@@ -19,3 +30,5 @@ macro(strata_poly_fork_attach)
   endif()
 endmacro()
 
+# what every target built from engine.cpp gets beside it
+set(STRATA_POLY_FORK_ENGINE_SOURCES src/poly/fork/ckpt_ring.cpp)
