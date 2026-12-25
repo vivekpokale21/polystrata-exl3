@@ -2,6 +2,11 @@
 // own comes back.  The rest of cpu_experts.cpp needs ggml, so CMake builds this: poly_workers_test.
 #include "cpu_experts.hpp"
 
+#if defined(__linux__)
+#include <sched.h>
+#endif
+
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -64,9 +69,24 @@ int main() {
     }
     Workers pool(8);
 #if defined(__linux__)
-    if (pool.pin(strata::poly::worker_cpu_order(strata::poly::cpu_slots())) != 7) {
+    const std::vector<strata::poly::CpuSlot> slots = strata::poly::cpu_slots();
+    const std::vector<int> order = strata::poly::worker_cpu_order(slots);
+    if (pool.pin(order) != 7) {
         std::fprintf(stderr, "FAIL: Workers::pin\n");
         std::_Exit(1);
+    }
+    {   // the caller left the workers' cores (where it had another to go to)
+        std::vector<int> wcores;
+        for (size_t i = 0; i < 7; ++i)
+            for (const auto& sl : slots)
+                if (sl.cpu == order[i % order.size()]) wcores.push_back(sl.core);
+        cpu_set_t mine;
+        if (sched_getaffinity(0, sizeof mine, &mine) == 0 && CPU_COUNT(&mine) < (int) slots.size())
+            for (const auto& sl : slots)
+                if (CPU_ISSET(sl.cpu, &mine) && std::find(wcores.begin(), wcores.end(), sl.core) != wcores.end()) {
+                    std::fprintf(stderr, "FAIL: Workers::pin left the caller on CPU %d, a worker's core\n", sl.cpu);
+                    std::_Exit(1);
+                }
     }
 #endif
     int checks = 0;

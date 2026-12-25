@@ -1,5 +1,7 @@
 // src/poly/cpu_experts.cpp - see the header.
 #include "cpu_experts.hpp"
+
+#include "exl3/exl3_format.hpp"
 #include "cpu_iq_avx2_8row.hpp"
 #include "cpu_nemo_avx2.hpp"
 #include "cpu_nvfp4_avx512.hpp"
@@ -622,7 +624,7 @@ Workers::Workers(int threads) : busy_((size_t) std::max(threads - 1, 0)) {
     for (int i = 1; i < threads; ++i) th_.emplace_back([this, i] { loop(i - 1); });
 }
 
-int Workers::pin(const std::vector<int>& cpus) {
+int Workers::pin(const std::vector<int>& cpus, bool caller_off) {
     if (cpus.empty()) return 0;
 #if defined(__linux__)
     int done = 0;
@@ -633,6 +635,18 @@ int Workers::pin(const std::vector<int>& cpus) {
         CPU_ZERO(&set);
         CPU_SET(c, &set);
         if (pthread_setaffinity_np(th_[i].native_handle(), sizeof set, &set) == 0) ++done;
+    }
+    if (done > 0 && caller_off) {   // the caller off the workers' cores (threads it starts later inherit that)
+        std::vector<int> cores;
+        const std::vector<CpuSlot> slots = cpu_slots();
+        for (size_t i = 0; i < th_.size(); ++i)
+            for (const CpuSlot& sl : slots)
+                if (sl.cpu == cpus[i % cpus.size()]) cores.push_back(sl.core);
+        cpu_set_t left;
+        CPU_ZERO(&left);
+        for (const CpuSlot& sl : slots)
+            if (std::find(cores.begin(), cores.end(), sl.core) == cores.end()) CPU_SET(sl.cpu, &left);
+        if (CPU_COUNT(&left) > 0) pthread_setaffinity_np(pthread_self(), sizeof left, &left);
     }
     return done;
 #elif defined(_WIN32)
@@ -977,6 +991,15 @@ void Aside::finish() {
 }
 
 bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::string& err) {
+    if (strata::kernels::exl3::gguf_type(gu_type) || strata::kernels::exl3::gguf_type(d_type))
+#if defined(STRATA_POLY_HAVE_EXL3)
+        return cpu_experts_exl3_ok(gu_type, gu_type, d_type, n_embd, n_ff, err);
+#else
+    {
+        err = "this build has no EXL3 experts";
+        return false;
+    }
+#endif
     for (const int type : {gu_type, d_type}) {
         const Rows t = rows_of(type);
         if (t.dot == nullptr) {
@@ -1000,6 +1023,15 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                  int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
                  const std::function<void()>* meanwhile, const uint8_t* late, const std::function<void(int)>* wait,
                  float situ_beta, float situ_lb, bool ungated_sqrelu) {
+    if (strata::kernels::exl3::gguf_type(gu_type)) {
+        if (situ_beta > 0.f || gelu || ungated_sqrelu) throw std::runtime_error("EXL3 experts take the clamped swiglu only");
+#if defined(STRATA_POLY_HAVE_EXL3)
+        return cpu_experts_exl3(workers, experts, n, rows, gu_type, u_type, d_type, n_embd, n_ff, x, limit, out,
+                                meanwhile, late, wait);
+#else
+        throw std::runtime_error("this build has no EXL3 experts");
+#endif
+    }
     const Rows tg = rows_of(gu_type), tu = rows_of(u_type), td = rows_of(d_type);
     const size_t gu_row = Q::row_bytes(gu_type, n_embd);
     const size_t u_row = Q::row_bytes(u_type, n_embd);

@@ -32,9 +32,10 @@ public:
 
     void run(int n, const std::function<void(int)>& fn);
     int threads() const { return (int) th_.size() + 1; }
-    /// --pin-workers: worker i (not the calling thread) runs on CPU cpus[i % size] from now on.  The workers pinned;
-    /// 0 where the system has no way to (only Linux here).
-    int pin(const std::vector<int>& cpus);
+    /// --pin-workers: worker i (not the calling thread) runs on CPU cpus[i % size] from now on.  The calling thread
+    /// (the one that runs task 0 and spins on the doorbell) leaves the cores those CPUs are on, both SMT threads,
+    /// where any CPU is left to it (on a worker core's second thread it slows that worker's calls).  The workers pinned; 0 where the system has no way to (only Linux here).
+    int pin(const std::vector<int>& cpus, bool caller_off = true);
 
 private:
     // Every thread takes tasks from next and counts what it ran down from left once, when it finds no more: with a
@@ -114,6 +115,8 @@ struct CpuExpert {
     float weight;
     int row = 0;
     float gate_scale = 1.f, up_scale = 1.f;   ///< NVFP4's global scales (ExpertScales), on the products
+    // EXL3 experts of their own rates (Layer::rate_gu): this one's K2 of gate (= up) and down; 0: the layer's types
+    uint8_t gu_k2 = 0, d_k2 = 0;
     // Optional T-MAC repacked bit-plane cold-expert weights (null when inactive or evicted from VRAM).
     const uint8_t* tmac_gate = nullptr;
     const uint8_t* tmac_up = nullptr;
@@ -123,6 +126,15 @@ struct CpuExpert {
     strata::quant::TmacFormat tmac_d_fmt{};
 };
 
+/// EXL3 experts (types 200 + K2, strata/kernels/exl3.hpp's GGUF form): gate, up and down all EXL3, at widths the
+/// kernels take.  cpu_expert_types_ok() asks it for an EXL3 type.
+bool cpu_experts_exl3_ok(int gu_type, int u_type, int d_type, int n_embd, int n_ff, std::string& err);
+/// cpu_experts() for EXL3 experts (it hands them here): X1 numerics (strata/kernels/cpu/exl3_cpu.hpp), the clamped
+/// swiglu (no SiTU or GELU), the same uses, rows, order of the late experts and output sum as cpu_experts().
+void cpu_experts_exl3(Workers& workers, const CpuExpert* experts, int n, int rows, int gu_type, int u_type,
+                      int d_type, int n_embd, int n_ff, const float* x, float limit, float* out,
+                      const std::function<void()>* meanwhile, const uint8_t* late,
+                      const std::function<void(int)>* wait);
 /// Checks that ggml-cpu has a dot product for both types.  Call once per layer format at load.
 bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::string& err);
 

@@ -4,6 +4,7 @@
 include(${CMAKE_CURRENT_LIST_DIR}/../exl3/exl3.cmake)
 
 macro(strata_poly_fork_attach)
+  strata_poly_exl3_attach()
   if(TARGET poly_qwen4_test AND STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
     # its planes norm and BF16 residual tests quantize through prefill_q8
     target_sources(poly_qwen4_test PRIVATE src/poly/prefill_q8_gemm.cu)
