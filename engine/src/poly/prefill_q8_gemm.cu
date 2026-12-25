@@ -1453,6 +1453,15 @@ bool q8_tc_device_supported() noexcept {
     return get_dev_caps(dev, caps);
 }
 
+void zero_act_scale_tail(void* act, int64_t rows, int64_t cols, void* stream) {
+    const int64_t nb = cols >> 5, sc_ld = act_scale_ld(rows);
+    if (rows <= 0 || sc_ld <= rows) return;
+    const int64_t n = nb * (sc_ld - rows);
+    zero_scale_tail_kernel<float><<<static_cast<unsigned>((n + 255) / 256), 256, 0, cs(stream)>>>(
+        rows, nb, sc_ld, act_scales(act, rows, cols));
+    ck("zero_act_scale_tail");
+}
+
 void quantize_f32(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream) {
     if (rows <= 0 || cols <= 0) return;
     if ((cols & 31) != 0) throw std::invalid_argument("prefill_q8 quantize_f32: cols must be multiple of 32");

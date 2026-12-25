@@ -56,6 +56,18 @@ void q4_gr_gate_mean_r(const float* r, const float* inv, const float* w_norm, co
 ///   r[t, c, d] += block_out[t, d] * (2.0f * sigmoid(inject[t, c] / hc)).
 void q4_gr_write(float* r, const float* block_out, const float* inject,
                  int n_embd, int hc, int rows, void* stream);
+/// A prompt pass's residual in BF16: each token's hc * n_embd values rounded to BF16 (round to nearest
+/// even) at the start of its own FP32 row, so the rows keep their FP32 stride and copies of them carry the BF16 values;
+/// q4_r_widen() puts them back as FP32.  In place.  False (nothing launched) when hc * n_embd > 8192.
+bool q4_r_narrow(float* r, int n_embd, int hc, int rows, void* stream);
+bool q4_r_widen(float* r, int n_embd, int hc, int rows, void* stream);
+/// q4_gr_write() on q4_r_narrow()'s rows: r = bf16(r + block_out * 2 sigmoid(inject / hc)).
+void q4_gr_write_bf16(float* r, const float* block_out, const float* inject, int n_embd, int hc, int rows, void* stream);
+/// moe_sum_bf16(d, w, fo) then q4_gr_write_bf16(r, fo, inject) in one pass, fo left as it was: the routed experts'
+/// BF16 rows (n_used a token, n_embd each) weighted onto the token's fo row, written into the BF16 residual.  The same
+/// bits as the two.  False (nothing launched) when n_embd % 4 != 0 or hc > 8.
+bool q4_moe_sum_gr_write_bf16(float* r, const float* fo, const uint16_t* d, const float* w, const float* inject,
+                              int n_embd, int n_used, int hc, int rows, void* stream);
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 /// Doorbell immediate + deferred merge for Qwen4 Hyper-Connections: adds immediate misses into fo_ (same layer)
@@ -143,6 +155,14 @@ void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, voi
                            int n_embd, int hc, int rows, void* stream);
 /// q4_gr_[write_]norm_quant (block_out set: the write first) that also writes each row's inverse RMS to rs[rows * hc]
 /// for q4_gr_up_mean_tc; xn may be nullptr (not written).  xq optional; the same bits.
+/// q4_gr_norm_rs_quant() without xn: the normed rows quantized for an int8 product of each token's hc streams, in
+/// prefill_q8's act layout (DenseTc::q8_act_for(), n = rows, n_in = hc * n_embd): codes [rows][hc * n_embd] and fp32
+/// scales [hc * n_embd / 32][sc_ld] (prefill_q8::act_scales(), act_scale_ld(rows)), the same codes and scales as
+/// prefill_q8::quantize_f32() of xn.  False (nothing launched) unless n_embd is a multiple of 256 up to 2048.  r_bf16: r
+/// holds q4_r_narrow()'s rows (and the write, with block_out, is rounded to BF16 as stored).
+bool q4_gr_norm_rs_planes(float* r, const float* block_out, const float* prev_inject, const float* w_norm, float* rs,
+                          int8_t* codes, float* sc, int64_t sc_ld, int n_embd, int hc, int rows, float eps,
+                          void* stream, bool r_bf16 = false);
 void q4_gr_norm_rs_quant(float* r, const float* block_out, const float* prev_inject, const float* w_norm,
                          float* rs, float* xn, void* xq, int n_embd, int hc, int rows, float eps, void* stream);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
@@ -156,8 +176,9 @@ void q4_gr_norm_rs_q8_planes(float* r, const float* block_out, const float* prev
 /// The up projection (whole, BF16: wup [hc * n_embd][k]) and the gated stream mean (q4_gr_gate_mean_quant, with xn
 /// recomputed from r, rs and w_norm) in one kernel for a prompt batch (sm_80+ CUDA, hc 4): the gate is never written.
 /// lo: silu's rows in BF16 (the lo_bf16 of the silu calls above).  False, nothing launched, where it does not apply.
+/// r_bf16: r holds q4_r_narrow()'s rows.
 bool q4_gr_up_mean_tc(const uint16_t* lo, const uint16_t* wup, const float* r, const float* rs, const float* w_norm,
-                      float* mixed, void* mixed_xq, int n, int n_embd, int hc, int k, void* stream);
+                      float* mixed, void* mixed_xq, int n, int n_embd, int hc, int k, void* stream, bool r_bf16 = false);
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 /// True when STRATA_POLY_CUDA_GR_PREFILL_OPT=1 is set (default OFF).

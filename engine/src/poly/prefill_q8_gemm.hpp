@@ -37,6 +37,10 @@ size_t act_bytes(int64_t rows, int64_t cols) noexcept;
 /// Pointer to the fp32 block scales [cols / 32][act_scale_ld(rows)] inside `act`.
 float* act_scales(void* act, int64_t rows, int64_t cols) noexcept;
 
+/// Zeroes the padding of `act`'s scales past `rows` (what quantize_f32() does after its rows): for an act whose codes
+/// and scales a caller's kernel wrote in this layout.
+void zero_act_scale_tail(void* act, int64_t rows, int64_t cols, void* stream);
+
 /// Exact byte size of a [rows x cols] Q8_0 matrix in q8_planes layout (identical to raw Q8_0: 0 extra persistent VRAM):
 /// int8 codes [rows][cols], followed by row-major fp16 scales [rows][cols / 32].
 inline size_t q8_planes_bytes(int64_t rows, int64_t cols) noexcept {

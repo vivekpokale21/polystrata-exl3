@@ -243,6 +243,8 @@ bool q4_hip_is_wave32() {
 #endif
 }
 
+__device__ __forceinline__ float q4_bf16_f(uint16_t h) { return __uint_as_float((uint32_t) h << 16); }
+
 __device__ __forceinline__ float warp_sum(float v) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__)
@@ -765,13 +767,26 @@ q4_gr_norm_kernel(float* r, const float* block_out,
     (void) rows;
     (void) gr_xn_stride;
     if (n_embd <= 2048) {
-        // Cache each thread's up-to-8 elements in registers (eliminates the second DRAM read of r_row).
-        float cached[8];
-        int k = 0;
-        for (int i = tid; i < n_embd; i += 256, ++k) {
-            float v = r_row[i];
+        // Cache each thread's up-to-8 elements in registers (eliminates the second DRAM read of r_row).  All of the
+        // loads go out before the first store (r and block_out may alias as far as the compiler knows, so a load after
+        // a store would wait for it): one round trip, not eight; the sums in the same order.
+        float cached[8], bov[8], wv[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int i = tid + k * 256;
+            if (i < n_embd) {
+                cached[k] = r_row[i];
+                if constexpr (WRITE_PREV) bov[k] = bo[i];
+                wv[k] = __ldg(wn + i);
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int i = tid + k * 256;
+            if (i >= n_embd) break;
+            float v = cached[k];
             if constexpr (WRITE_PREV) {
-                v = fmaf(bo[i], gw, v);
+                v = fmaf(bov[k], gw, v);
                 r_row[i] = v;
             }
             cached[k] = v;
@@ -784,9 +799,9 @@ q4_gr_norm_kernel(float* r, const float* block_out,
         if constexpr (QUANT) {
             q_base = xq + ((size_t) t * hc + c) * (n_embd >> 5);
         }
-        k = 0;
+        int k = 0;
         for (int i = tid; i < n_embd; i += 256, ++k) {
-            const float xi = cached[k] * inv * __ldg(wn + i);
+            const float xi = cached[k] * inv * wv[k];
             if (xn) xn_row[i] = xi;
             if constexpr (QUANT) q8_put(q_base, i, xi);
         }
@@ -813,6 +828,146 @@ q4_gr_norm_kernel(float* r, const float* block_out,
         const float xi = r_row[i] * inv * __ldg(wn + i);
         if (xn) xn_row[i] = xi;
         if constexpr (QUANT) q8_put(q_base, i, xi);
+    }
+}
+
+
+// q4_gr_norm_kernel's rows (n_embd <= 2048, a multiple of 256, as it computes them), quantized for the int8 dense
+// product of the token's hc streams (n_in = hc * n_embd) in the prefill_q8 act layout (codes [token][hc * n_embd],
+// fp32 scales [hc * n_embd / 32][sc_ld]) instead of written as xn: each 32
+// values' absolute max over the warp that holds them, d = max / 127, codes rintf(v * 127 / max) clamped to +-127 - the
+// codes and scales prefill_q8::quantize_f32() gives the floats xn would hold, without their write and read back.
+// RB: r's rows in BF16 (q4_r_narrow()'s layout: token t's hc x n_embd values at the start of its FP32 row), the write
+// rounded to BF16 as stored and the norm over the stored values
+template <bool WRITE_PREV, bool RB = false>
+__global__ void __launch_bounds__(256)
+q4_gr_norm_planes_kernel(float* r, const float* block_out, const float* prev_inject, const float* __restrict__ w_norm,
+                         int8_t* __restrict__ codes, float* __restrict__ scales, int64_t sc_ld,
+                         int n_embd, int hc, float eps, float* rs) {
+    pdl_trigger();
+    pdl_wait();
+    __shared__ float part[8];
+    const int b = blockIdx.x;
+    const int t = b / hc;
+    const int c = b - t * hc;
+    const int tid = threadIdx.x;
+    const size_t row_off = ((size_t) t * hc + c) * n_embd;
+    float* r_row = r + row_off;
+    uint16_t* rb_row = reinterpret_cast<uint16_t*>(r) + (size_t) t * 2 * hc * n_embd + (size_t) c * n_embd;
+    const float* wn = w_norm + (size_t) c * n_embd;
+    float gw = 0.0f;
+    const float* bo = nullptr;
+    if constexpr (WRITE_PREV) {
+        gw = 2.0f * q4_sigmoid(prev_inject[(size_t) t * hc + c] / float(hc));
+        bo = block_out + (size_t) t * n_embd;
+    }
+    float ss = 0.0f;
+    float cached[8];
+    int k = 0;
+    for (int i = tid; i < n_embd; i += 256, ++k) {
+        float v = RB ? q4_bf16_f(rb_row[i]) : r_row[i];
+        if constexpr (WRITE_PREV) {
+            v = fmaf(bo[i], gw, v);
+            if constexpr (RB) {
+                const uint16_t h = q4_bf16_rne(v);
+                rb_row[i] = h;
+                v = q4_bf16_f(h);
+            } else {
+                r_row[i] = v;
+            }
+        }
+        cached[k] = v;
+        ss = fmaf(v, v, ss);
+    }
+    const float total_ss = block_sum_256(ss, part);
+    const float inv = rsqrtf(total_ss / float(n_embd) + eps);
+    if (rs && tid == 0) rs[b] = inv;
+    k = 0;
+    for (int i = tid; i < n_embd; i += 256, ++k) {
+        const float xi = cached[k] * inv * __ldg(wn + i);
+        float amax = fabsf(xi);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+        const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        const float qf = isnan(xi) ? 0.0f : fminf(fmaxf(rintf(xi * id), -127.0f), 127.0f);
+        codes[row_off + i] = static_cast<int8_t>(__float2int_rn(qf));
+        if ((tid & 31) == 0) scales[(((size_t) c * n_embd + i) >> 5) * sc_ld + t] = d;
+    }
+}
+
+// q4_gr_write_kernel on q4_r_narrow()'s BF16 rows: the sum rounded to BF16
+__global__ void __launch_bounds__(256)
+q4_gr_write_bf16_kernel(float* r, const float* block_out, const float* inject, int n_embd, int hc) {
+    pdl_trigger();
+    pdl_wait();
+    const int b = blockIdx.x;
+    const int t = b / hc;
+    const int c = b - t * hc;
+    const float gw = 2.0f * q4_sigmoid(inject[(size_t) t * hc + c] / float(hc));
+    uint16_t* rb_row = reinterpret_cast<uint16_t*>(r) + (size_t) t * 2 * hc * n_embd + (size_t) c * n_embd;
+    const float* bo = block_out + (size_t) t * n_embd;
+    for (int i = threadIdx.x; i < n_embd; i += 256) rb_row[i] = q4_bf16_rne(fmaf(bo[i], gw, q4_bf16_f(rb_row[i])));
+}
+
+// moe_sum_bf16_kernel + q4_gr_write_bf16_kernel in one: a block a token, 4 values a thread at a time.  The same
+// expressions in the same order (s += w x; fo + s; fma(fo_i, gw, r)), so the same bits.
+__global__ void __launch_bounds__(256)
+q4_moe_sum_gr_write_bf16_kernel(float* r, const float* fo, const uint16_t* d, const float* w, const float* inject,
+                                int n_embd, int n_used, int hc) {
+    pdl_trigger();
+    pdl_wait();
+    const int t = blockIdx.x;
+    const size_t first = (size_t) t * n_used;
+    float gw[8];
+    for (int c = 0; c < hc; ++c) gw[c] = 2.0f * q4_sigmoid(inject[(size_t) t * hc + c] / float(hc));
+    uint16_t* rb = reinterpret_cast<uint16_t*>(r) + (size_t) t * 2 * hc * n_embd;
+    for (int i = threadIdx.x * 4; i < n_embd; i += 256 * 4) {
+        float s[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int k = 0; k < n_used; ++k) {
+            const float wk = w[first + k];
+            const uint2 q = *reinterpret_cast<const uint2*>(d + (first + k) * n_embd + i);
+            s[0] += wk * __uint_as_float(q.x << 16);
+            s[1] += wk * __uint_as_float(q.x & 0xffff0000u);
+            s[2] += wk * __uint_as_float(q.y << 16);
+            s[3] += wk * __uint_as_float(q.y & 0xffff0000u);
+        }
+        const float4 f = *reinterpret_cast<const float4*>(fo + (size_t) t * n_embd + i);
+        float o[4] = {f.x, f.y, f.z, f.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) o[j] += s[j];
+        for (int c = 0; c < hc; ++c) {
+            uint16_t* rp = rb + (size_t) c * n_embd + i;
+            const uint2 q = *reinterpret_cast<const uint2*>(rp);
+            const uint16_t h0 = q4_bf16_rne(fmaf(o[0], gw[c], __uint_as_float(q.x << 16)));
+            const uint16_t h1 = q4_bf16_rne(fmaf(o[1], gw[c], __uint_as_float(q.x & 0xffff0000u)));
+            const uint16_t h2 = q4_bf16_rne(fmaf(o[2], gw[c], __uint_as_float(q.y << 16)));
+            const uint16_t h3 = q4_bf16_rne(fmaf(o[3], gw[c], __uint_as_float(q.y & 0xffff0000u)));
+            *reinterpret_cast<uint2*>(rp) = make_uint2(h0 | (uint32_t) h1 << 16, h2 | (uint32_t) h3 << 16);
+        }
+    }
+}
+
+// A token's FP32 row (D = hc x n_embd values) to BF16 at the start of the same bytes (NARROW), or back (the block reads
+// the whole row before it writes, so in place is safe).  D <= 32 x 256.
+template <bool NARROW>
+__global__ void __launch_bounds__(256) q4_r_cast_kernel(float* r, int D) {
+    float* row = r + (size_t) blockIdx.x * D;
+    uint16_t* h = reinterpret_cast<uint16_t*>(row);
+    float v[32];
+#pragma unroll
+    for (int k = 0; k < 32; ++k) {
+        const int i = threadIdx.x + k * 256;
+        if (i < D) v[k] = NARROW ? row[i] : q4_bf16_f(h[i]);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < 32; ++k) {
+        const int i = threadIdx.x + k * 256;
+        if (i < D) {
+            if (NARROW) h[i] = q4_bf16_rne(v[k]);
+            else row[i] = v[k];
+        }
     }
 }
 
@@ -977,7 +1132,8 @@ q4_gr_silu_kernel(const float* __restrict__ in, float* __restrict__ lo, QB* __re
 // through shared memory: quarter tiles (64 tokens x 2 streams), double buffered with cp.async in the main loop's
 // space, the first half prefetched into L2 while the gate is computed.  Each output sums its streams in ascending
 // order, as q4_gr_gate_mean_kernel does.
-template <bool QUANT>
+// RB: r's rows in BF16 (q4_r_narrow()'s layout), staged as BF16 in the r quarters
+template <bool QUANT, bool RB = false>
 __global__ void __launch_bounds__(256, 2)
 q4_gr_up_mean_tc_kernel(const uint16_t* __restrict__ lob, const uint16_t* __restrict__ wup, const float* __restrict__ r,
                         const float* __restrict__ rs, const float* __restrict__ w_norm, float* __restrict__ mixed,
@@ -999,7 +1155,13 @@ q4_gr_up_mean_tc_kernel(const uint16_t* __restrict__ lob, const uint16_t* __rest
     // the epilogue's first half (tokens warp*16 + g: one 128-byte line per token and stream) into L2
     {
         const int tl = tid >> 2, c = tid & 3, t = t0 + (tl >> 3) * 16 + (tl & 7);
-        if (t < n) asm volatile("prefetch.global.L2 [%0];" ::"l"(r + ((size_t) t * H + c) * n_embd + d0));
+        if (t < n) {
+            if (RB)
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(reinterpret_cast<const uint16_t*>(r) + (size_t) t * 2 * H * n_embd +
+                                                                  (size_t) c * n_embd + d0));
+            else
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(r + ((size_t) t * H + c) * n_embd + d0));
+        }
     }
     float acc[16][4];
 #pragma unroll
@@ -1062,6 +1224,19 @@ q4_gr_up_mean_tc_kernel(const uint16_t* __restrict__ lob, const uint16_t* __rest
     auto issue_r = [&](int qi) {
         const int ih = qi >> 1, ch = qi & 1;
         float* buf = rq + (qi & 1) * 64 * RQS;
+        if constexpr (RB) {   // a (token, stream)'s 32 values: 4 x 16 B, at tl * 2 RQS + cc * 32 halves
+            uint16_t* bh = reinterpret_cast<uint16_t*>(buf);
+            const uint16_t* rh = reinterpret_cast<const uint16_t*>(r);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int u = tid + j * 256, row = u >> 2, part = u & 3, tl = row >> 1, cc = row & 1;
+                const int t = t0 + (tl >> 3) * 16 + 8 * ih + (tl & 7);
+                cp16(bh + tl * 2 * RQS + cc * 32 + part * 8,
+                     rh + (size_t) (t < n ? t : 0) * 2 * H * n_embd + (size_t) (ch * 2 + cc) * n_embd + d0 + part * 8, t < n);
+            }
+            asm volatile("cp.async.commit_group;\n" ::);
+            return;
+        }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int u = tid + j * 256, row = u >> 3, part = u & 7, tl = row >> 1, cc = row & 1;
@@ -1098,7 +1273,15 @@ q4_gr_up_mean_tc_kernel(const uint16_t* __restrict__ lob, const uint16_t* __rest
 #pragma unroll
                 for (int cc = 0; cc < 2; ++cc) {
                     const int c = ch * 2 + cc;
-                    const float2 rv = *reinterpret_cast<const float2*>(buf + cc * 32 + dlt * 8 + 2 * q);
+                    float2 rv;
+                    if constexpr (RB) {
+                        const uint32_t pr = *reinterpret_cast<const uint32_t*>(
+                            reinterpret_cast<const uint16_t*>(rq + (qi & 1) * 64 * RQS) + (warp * 8 + g) * 2 * RQS + cc * 32 +
+                            dlt * 8 + 2 * q);
+                        rv = make_float2(q4_bf16_f((uint16_t) (pr & 0xffffu)), q4_bf16_f((uint16_t) (pr >> 16)));
+                    } else {
+                        rv = *reinterpret_cast<const float2*>(buf + cc * 32 + dlt * 8 + 2 * q);
+                    }
                     const float2 wv = __ldg(reinterpret_cast<const float2*>(w_norm + (size_t) c * n_embd + d));
                     a[dlt * 2] = fmaf(rv.x * rsv[c] * wv.x, q4_sigmoid(acc[c * 4 + dlt][i * 2]), a[dlt * 2]);
                     a[dlt * 2 + 1] = fmaf(rv.y * rsv[c] * wv.y, q4_sigmoid(acc[c * 4 + dlt][i * 2 + 1]), a[dlt * 2 + 1]);
@@ -7854,6 +8037,38 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
     launched("q4_gr_norm_quant");
 }
 
+bool q4_r_narrow(float* r, int n_embd, int hc, int rows, void* stream) {
+    const int D = n_embd * hc;
+    if (rows <= 0 || D > 32 * 256) return rows <= 0;
+    q4_r_cast_kernel<true><<<rows, 256, 0, cs(stream)>>>(r, D);
+    launched("q4_r_narrow");
+    return true;
+}
+
+bool q4_r_widen(float* r, int n_embd, int hc, int rows, void* stream) {
+    const int D = n_embd * hc;
+    if (rows <= 0 || D > 32 * 256) return rows <= 0;
+    q4_r_cast_kernel<false><<<rows, 256, 0, cs(stream)>>>(r, D);
+    launched("q4_r_widen");
+    return true;
+}
+
+bool q4_moe_sum_gr_write_bf16(float* r, const float* fo, const uint16_t* d, const float* w, const float* inject,
+                              int n_embd, int n_used, int hc, int rows, void* stream) {
+    if (n_embd % 4 != 0 || hc > 8) return false;
+    if (rows <= 0) return true;
+    launch_pdl(q4_moe_sum_gr_write_bf16_kernel, dim3(rows), dim3(256), 0, cs(stream), r, fo, d, w, inject, n_embd,
+               n_used, hc);
+    launched("q4_moe_sum_gr_write_bf16");
+    return true;
+}
+
+void q4_gr_write_bf16(float* r, const float* block_out, const float* inject, int n_embd, int hc, int rows, void* stream) {
+    if (rows <= 0) return;
+    launch_pdl(q4_gr_write_bf16_kernel, dim3(rows * hc), dim3(256), 0, cs(stream), r, block_out, inject, n_embd, hc);
+    launched("q4_gr_write_bf16");
+}
+
 void q4_gr_write(float* r, const float* block_out, const float* inject,
                  int n_embd, int hc, int rows, void* stream) {
     if (rows <= 0) return;
@@ -7998,6 +8213,31 @@ void q4_gr_norm_rs_q8_planes(float* r, const float* block_out, const float* prev
 }
 #endif
 
+bool q4_gr_norm_rs_planes(float* r, const float* block_out, const float* prev_inject, const float* w_norm, float* rs,
+                          int8_t* codes, float* sc, int64_t sc_ld, int n_embd, int hc, int rows, float eps,
+                          void* stream, bool r_bf16) {
+    if (rows <= 0 || !codes || !sc || sc_ld < rows || n_embd % 256 != 0 || n_embd > 2048) return false;
+    const dim3 grid(rows * hc), block(256);
+    if (r_bf16) {
+        if (block_out)
+            launch_pdl(q4_gr_norm_planes_kernel<true, true>, grid, block, 0, cs(stream), r, block_out, prev_inject, w_norm,
+                       codes, sc, sc_ld, n_embd, hc, eps, rs);
+        else
+            launch_pdl(q4_gr_norm_planes_kernel<false, true>, grid, block, 0, cs(stream), r, (const float*) nullptr,
+                       (const float*) nullptr, w_norm, codes, sc, sc_ld, n_embd, hc, eps, rs);
+        launched("q4_gr_norm_rs_planes");
+        return true;
+    }
+    if (block_out)
+        launch_pdl(q4_gr_norm_planes_kernel<true>, grid, block, 0, cs(stream), r, block_out, prev_inject, w_norm, codes,
+                   sc, sc_ld, n_embd, hc, eps, rs);
+    else
+        launch_pdl(q4_gr_norm_planes_kernel<false>, grid, block, 0, cs(stream), r, (const float*) nullptr,
+                   (const float*) nullptr, w_norm, codes, sc, sc_ld, n_embd, hc, eps, rs);
+    launched("q4_gr_norm_rs_planes");
+    return true;
+}
+
 void q4_gr_split_silu_quant(const float* lo_inj, float* lo, void* lo_xq, float* inject,
                             int hc_lr, int hc, int rows, void* stream, uint16_t* lo_bf16) {
     if (rows <= 0) return;
@@ -8041,10 +8281,10 @@ void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, voi
 }
 
 bool q4_gr_up_mean_tc(const uint16_t* lo, const uint16_t* wup, const float* r, const float* rs, const float* w_norm,
-                      float* mixed, void* mixed_xq, int n, int n_embd, int hc, int k, void* stream) {
+                      float* mixed, void* mixed_xq, int n, int n_embd, int hc, int k, void* stream, bool r_bf16) {
 #if defined(__HIPCC__)
     (void) lo, (void) wup, (void) r, (void) rs, (void) w_norm, (void) mixed, (void) mixed_xq, (void) n, (void) n_embd,
-        (void) hc, (void) k, (void) stream;
+        (void) hc, (void) k, (void) stream, (void) r_bf16;
     return false;
 #else
     const auto a16 = [](const void* p) { return ((uintptr_t) p & 15u) == 0; };
@@ -8053,7 +8293,11 @@ bool q4_gr_up_mean_tc(const uint16_t* lo, const uint16_t* wup, const float* r, c
         !a16(wup) || !a16(r) || !a16(rs) || !a8(w_norm) || !a8(mixed) || ((uintptr_t) mixed_xq & 3u) != 0)
         return false;
     const dim3 grid((unsigned) (n_embd / 32), (unsigned) ((n + 127) / 128));
-    if (mixed_xq)
+    if (r_bf16 && mixed_xq)
+        q4_gr_up_mean_tc_kernel<true, true><<<grid, 256, 0, cs(stream)>>>(lo, wup, r, rs, w_norm, mixed, (QB*) mixed_xq, n, n_embd, k);
+    else if (r_bf16)
+        q4_gr_up_mean_tc_kernel<false, true><<<grid, 256, 0, cs(stream)>>>(lo, wup, r, rs, w_norm, mixed, nullptr, n, n_embd, k);
+    else if (mixed_xq)
         q4_gr_up_mean_tc_kernel<true><<<grid, 256, 0, cs(stream)>>>(lo, wup, r, rs, w_norm, mixed, (QB*) mixed_xq, n, n_embd, k);
     else
         q4_gr_up_mean_tc_kernel<false><<<grid, 256, 0, cs(stream)>>>(lo, wup, r, rs, w_norm, mixed, nullptr, n, n_embd, k);

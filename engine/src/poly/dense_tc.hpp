@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <cstdint>
 
 namespace strata::poly {
@@ -104,6 +105,27 @@ public:
     bool mul_q8_prepared(int ggml_type, const void* w, float scale, int n_in, int n_out,
                          float* y, int n, void* stream);
 
+    /// The activation buffer for an x of n rows of n_in values that the caller quantizes itself, in the
+    /// prefill_q8 act layout (int8 codes, then fp32 scales [n_in / 32][act_scale_ld(n)]; this zeroes the scales'
+    /// padding): the next product of Q8_0 / q8_planes weights on x (that pointer, n, n_in) reads it instead of
+    /// quantizing x, which then need not hold values.  nullptr when such a product would not run here (the caller
+    /// then writes x and quantizes nothing).  The caller's kernel must give the same codes and scales as quantize_f32().
+    void* q8_act_for(const float* x, int n, int n_in, void* stream) noexcept;
+    /// True while q8_act_for()'s activation waits for its product (a caller's check that it ran).
+    bool q8_act_pending() const noexcept { return pre_x_ != nullptr; }
+
+    /// y = x W for n rows of x (F32, n_in apart; y's rows ldy apart) and a weight the caller decodes: decode(row0, m,
+    /// dst) writes W's output rows row0 .. row0 + m - 1 as FP16 rows of n_in values (dst[c][r]), m a multiple of
+    /// `align` but at the end.  x is made FP16 when convert_x, else the last call's FP16 rows are used (the same x).
+    /// cuBLAS, F32 accumulation, the weight in tiles of the scratch's size.  False (y untouched) when it cannot run.
+    /// keep (n_out x n_in FP16, given): the tiles are decoded there, each at its own rows, and multiplied from there;
+    /// kept: they are there already (the same weights' last call), no decode.  The same tiles, so the same bits.
+    bool mul_decoded_f16(void* blas, int n_in, int n_out, const float* x, int n, float* y, int ldy, int align,
+                         const std::function<void(int, int, uint16_t*)>& decode, bool convert_x, void* stream,
+                         uint16_t* keep = nullptr, bool kept = false);
+    /// A matrix mul_decoded_f16() takes (at upload): its rows' width for reserve().
+    void note_decoded(int n_in) noexcept;
+
     /// A dense matrix of the model (at upload): reserve() sizes the scratch from the ones DenseTc may take.
     /// Set `can_repack_q8_planes` to false for Q8_0 matrices that are never repacked to q8_planes (e.g. output.weight)
     /// so note() records activation width (`note_q8_in_`) without inflating transposed-scale scratch (`note_q8_sc_`).
@@ -136,6 +158,7 @@ private:
     bool ensure_w(size_t bytes, void* stream) noexcept;
     bool ensure_q8_act(size_t bytes, void* stream) noexcept;
     bool ensure_q8_wscale(size_t bytes, void* stream) noexcept;
+    bool quantize_act(const float* x, int n, int n_in, void* stream);   // into q8_act_, or q8_act_for()'s already there
     bool can_alloc_q8_req(size_t w_bytes, size_t sc_bytes) const noexcept;
     bool ensure_q8_req(size_t w_bytes, size_t sc_bytes, void* stream) noexcept;
     bool mul_q8_requant_prepared(int ggml_type, const void* w, float scale,
@@ -157,6 +180,8 @@ private:
     size_t w_bytes_ = 0;
     void* q8_act_ = nullptr;
     size_t q8_act_bytes_ = 0;
+    const float* pre_x_ = nullptr;   // q8_act_for(): the x whose act q8_act_ holds, its rows and width
+    int pre_n_ = 0, pre_in_ = 0;
     size_t kept_q8_act_bytes_ = 0;   // baseline q8_act_bytes_ reserved for native Q8_0 (0 when none reserved)
     uint16_t* q8_wscale_ = nullptr;
     size_t q8_wscale_bytes_ = 0;

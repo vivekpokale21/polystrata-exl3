@@ -2539,6 +2539,31 @@ __global__ void moe_gather_add_vec4_kernel(const float4* __restrict__ dx4, const
     }
 }
 
+// moe_sum_kernel over BF16 rows: 4 values a thread (8-byte loads), the same k order
+__global__ void moe_sum_bf16_kernel(const uint16_t* __restrict__ x, const float* __restrict__ w,
+                                    float* __restrict__ acc, int n, int n_used) {
+    const int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i >= n) return;
+    const size_t first = size_t(blockIdx.y) * n_used;
+    float s[4] = {0.f, 0.f, 0.f, 0.f};
+    const bool vec = (n & 3) == 0;
+    for (int k = 0; k < n_used; ++k) {
+        const float wk = w[first + k];
+        const uint16_t* xr = x + (first + k) * n + i;
+        if (vec) {
+            const uint2 q = *reinterpret_cast<const uint2*>(xr);
+            s[0] += wk * __uint_as_float(q.x << 16);
+            s[1] += wk * __uint_as_float(q.x & 0xffff0000u);
+            s[2] += wk * __uint_as_float(q.y << 16);
+            s[3] += wk * __uint_as_float(q.y & 0xffff0000u);
+        } else {
+            for (int j = 0; j < 4 && i + j < n; ++j) s[j] += wk * __uint_as_float((uint32_t) xr[j] << 16);
+        }
+    }
+    float* ar = acc + size_t(blockIdx.y) * n + i;
+    for (int j = 0; j < 4 && i + j < n; ++j) ar[j] += s[j];
+}
+
 __global__ void add_bias_kernel(const float* __restrict__ b, float* __restrict__ acc, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) acc[size_t(blockIdx.y) * n + i] += b[i];
@@ -5561,9 +5586,30 @@ __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const in
                                  float* __restrict__ w, int n_expert, int n_used, int skip_from, int layer,
                                  const float* __restrict__ x, float* hx, int n, int rows, ExpertBell* bell,
                                  uint32_t* seq, bool tail_renorm, const float* __restrict__ escale) {
+    // The picks' ids, weights, slots and scales are read by one thread each, at once, while thread 0 asks the host's
+    // abort word: thread 0's walk below then reads shared memory, not a chain of dependent global reads.
+    constexpr int kPre = 256;
+    __shared__ int32_t s_e[kPre];
+    __shared__ float s_w[kPre], s_rk[kPre];
+    __shared__ bool s_res[kPre];
     __shared__ int jobs;
+    const int picks = rows * n_used;
+    const bool pre = picks <= kPre && picks <= (int) blockDim.x;
+    if (pre && (int) threadIdx.x < picks) {
+        const int k = threadIdx.x;
+        const int32_t e = ids[k];
+        s_e[k] = e;
+        if (e >= 0 && e < n_expert) {
+            const float wk = w[k];
+            s_w[k] = wk;
+            s_rk[k] = tail_renorm ? bell_raw_prob(escale, e, wk) : 0.0f;
+            s_res[k] = slots[e] != nullptr;
+        }
+    }
+    const bool aborted = threadIdx.x == 0 && bell_peek(&bell->abort);
+    __syncthreads();
     if (threadIdx.x == 0) {
-        if (bell_peek(&bell->abort)) {
+        if (aborted) {
             jobs = 0;
         } else {
             int j = 0;
@@ -5574,12 +5620,12 @@ __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const in
                 bool pruned = false;
                 for (int u = 0; u < n_used; ++u) {
                     const int k = t * n_used + u;
-                    const int32_t e = ids[k];
+                    const int32_t e = pre ? s_e[k] : ids[k];
                     if (e < 0 || e >= n_expert) continue;
-                    const float wk = w[k];
-                    const float rk = tail_renorm ? bell_raw_prob(escale, e, wk) : 0.0f;
+                    const float wk = pre ? s_w[k] : w[k];
+                    const float rk = !tail_renorm ? 0.0f : pre ? s_rk[k] : bell_raw_prob(escale, e, wk);
                     if (tail_renorm) w_orig += rk;
-                    if (slots[e]) {
+                    if (pre ? s_res[k] : slots[e] != nullptr) {
                         if (tail_renorm) w_kept += rk;
                     } else if (u < skip_from) {
                         if (j < kBellJobs) {
@@ -5598,30 +5644,34 @@ __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const in
                     if (sc != 1.0f) {
                         for (int u = 0; u < n_used; ++u) {
                             const int k = t * n_used + u;
-                            const int32_t e = ids[k];
-                            if (e >= 0 && e < n_expert && slots[e]) w[k] *= sc;
+                            const int32_t e = pre ? s_e[k] : ids[k];
+                            if (e >= 0 && e < n_expert && (pre ? s_res[k] : slots[e] != nullptr)) w[k] *= sc;
                         }
                         for (int i = j0; i < j; ++i) bell->w[i] *= sc;
                     }
                 }
             }
             jobs = j;
+            if (j > 0) {
+                bell->layer = layer;
+                bell->n = j;
+                bell->rows = rows;
+            }
         }
+    } else {
+        // The input goes to the host while thread 0 walks the picks; with no job the host never reads it (it reads hx
+        // only after a ring, and the previous layer's add waited for its experts), so the copy is harmless then.
+        const int total = rows * n;
+        for (int i = threadIdx.x - 1; i < total; i += blockDim.x - 1) hx[i] = x[i];
     }
     __syncthreads();
     if (jobs == 0) {
         if (threadIdx.x == 0) seq[1] = 0;
         return;
     }
-    const int total = rows * n;
-    for (int i = threadIdx.x; i < total; i += blockDim.x) hx[i] = x[i];
-    __threadfence_system();   // the input and the jobs are the host's before the ring (bell_poke())
+    __threadfence_system();   // the input, the jobs and their count are the host's before the ring (bell_poke())
     __syncthreads();
     if (threadIdx.x == 0) {
-        bell->layer = layer;
-        bell->n = jobs;
-        bell->rows = rows;
-        __threadfence_system();
         uint32_t s = ++seq[0];
         if (s == 0) s = ++seq[0];
         bell_poke(&bell->ring, s);
@@ -5932,6 +5982,10 @@ void route_rows_consensus(const float* logits, const void* const* slots, int n_e
         else if (n_expert <= 8 * WARP) launch(route_consensus_kernel<8>);
         else launch(route_consensus_kernel<ROUTE_PER>);
     }
+}
+
+void moe_sum_bf16(const uint16_t* x, const float* w, float* acc, int n, int n_used, int rows, void* stream) {
+    moe_sum_bf16_kernel<<<dim3(grid((n + 3) / 4, 256), rows), 256, 0, cs(stream)>>>(x, w, acc, n, n_used);
 }
 
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream) {

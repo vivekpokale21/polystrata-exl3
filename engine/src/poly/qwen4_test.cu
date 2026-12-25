@@ -2,6 +2,7 @@
 #include "draft_head_q4.hpp"
 #include "gdn_state_bf16.hpp"
 #include "qwen4_kernels.hpp"
+#include "prefill_q8_gemm.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -181,6 +182,329 @@ float bf16_to_float(uint16_t h) {
     float f = 0.0f;
     std::memcpy(&f, &u, 4);
     return f;
+}
+
+// STRATA_POLY_GR_PLANES: q4_gr_norm_rs_planes writes the bytes prefill_q8::quantize_f32() makes of q4_gr_norm_rs_quant's
+// xn (codes and fp32 scales; its padding left as the caller zeroes it), and the same r and inverse RMS: with and without
+// the residual write, rows a multiple of 128 and not (scale padding), magnitudes from tiny to large, a zero row and
+// a row of one NaN.  It refuses n_embd it does not take.
+void test_gr_norm_planes(std::mt19937& rng, cudaStream_t st) {
+    struct Case { int n_embd, rows; float amp; };
+    const Case cases[] = {{2048, 130, 1.5f}, {2048, 256, 40.0f}, {1024, 33, 1e-3f}, {256, 1, 1.0f}, {512, 300, 3.0f}};
+    const int hc = 4;
+    const float eps = 1e-6f;
+    for (const Case& c : cases) {
+        const int n_embd = c.n_embd, rows = c.rows, hc_dim = hc * n_embd;
+        auto r0 = rand_vec((size_t) rows * hc_dim, rng, c.amp);
+        if (rows > 2) {
+            std::fill(r0.begin() + (size_t) 1 * n_embd, r0.begin() + (size_t) 2 * n_embd, 0.0f);   // a zero row
+            r0[(size_t) 2 * n_embd + 7] = std::numeric_limits<float>::quiet_NaN();                   // a NaN in a row
+        }
+        auto bo = rand_vec((size_t) rows * n_embd, rng, c.amp);
+        auto pinj = rand_vec((size_t) rows * hc, rng, 2.0f);
+        auto wnorm = rand_vec((size_t) hc_dim, rng, 1.2f);
+        const size_t act_b = prefill_q8::act_bytes(rows, hc_dim);
+        const int64_t sc_ld = prefill_q8::act_scale_ld(rows);
+        float *d_r, *d_r2, *d_bo, *d_pinj, *d_wn, *d_xn, *d_rs, *d_rs2;
+        void *d_act, *d_act2;
+        ck(cudaMalloc(&d_r, r0.size() * 4), "m");
+        ck(cudaMalloc(&d_r2, r0.size() * 4), "m");
+        ck(cudaMalloc(&d_bo, bo.size() * 4), "m");
+        ck(cudaMalloc(&d_pinj, pinj.size() * 4), "m");
+        ck(cudaMalloc(&d_wn, wnorm.size() * 4), "m");
+        ck(cudaMalloc(&d_xn, r0.size() * 4), "m");
+        ck(cudaMalloc(&d_rs, (size_t) rows * hc * 4), "m");
+        ck(cudaMalloc(&d_rs2, (size_t) rows * hc * 4), "m");
+        ck(cudaMalloc(&d_act, act_b), "m");
+        ck(cudaMalloc(&d_act2, act_b), "m");
+        ck(cudaMemcpy(d_bo, bo.data(), bo.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(d_pinj, pinj.data(), pinj.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(d_wn, wnorm.data(), wnorm.size() * 4, cudaMemcpyHostToDevice), "c");
+        auto get = [&](const void* d, size_t bytes) {
+            std::vector<uint8_t> h(bytes);
+            ck(cudaMemcpy(h.data(), d, bytes, cudaMemcpyDeviceToHost), "c");
+            return h;
+        };
+        for (int write = 0; write < 2; ++write) {
+            ck(cudaMemcpy(d_r, r0.data(), r0.size() * 4, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(d_r2, r0.data(), r0.size() * 4, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemset(d_act, 0x5a, act_b), "s");
+            ck(cudaMemset(d_act2, 0x5a, act_b), "s");
+            // the reference: xn, then quantize_f32 (which also zeroes the scales' padding)
+            q4_gr_norm_rs_quant(d_r2, write ? d_bo : nullptr, write ? d_pinj : nullptr, d_wn, d_rs2, d_xn, nullptr,
+                                n_embd, hc, rows, eps, st);
+            prefill_q8::quantize_f32(d_xn, rows, hc_dim, hc_dim, d_act2, st);
+            prefill_q8::zero_act_scale_tail(d_act, rows, hc_dim, st);
+            const bool ok = q4_gr_norm_rs_planes(d_r, write ? d_bo : nullptr, write ? d_pinj : nullptr, d_wn, d_rs,
+                                                 static_cast<int8_t*>(d_act), prefill_q8::act_scales(d_act, rows, hc_dim),
+                                                 sc_ld, n_embd, hc, rows, eps, st);
+            ck(cudaStreamSynchronize(st), "sync");
+            if (!ok || get(d_act, act_b) != get(d_act2, act_b) || get(d_r, r0.size() * 4) != get(d_r2, r0.size() * 4) ||
+                get(d_rs, (size_t) rows * hc * 4) != get(d_rs2, (size_t) rows * hc * 4)) {
+                std::fprintf(stderr, "FAIL gr_norm_planes (write=%d n_embd=%d rows=%d amp=%g): ok=%d\n", write, n_embd,
+                             rows, c.amp, (int) ok);
+                std::exit(1);
+            }
+        }
+        for (void* p : {(void*) d_r, (void*) d_r2, (void*) d_bo, (void*) d_pinj, (void*) d_wn, (void*) d_xn, (void*) d_rs,
+                        (void*) d_rs2, d_act, d_act2})
+            cudaFree(p);
+    }
+    float* dummy = nullptr;
+    int8_t codes[1];
+    if (q4_gr_norm_rs_planes(dummy, nullptr, nullptr, dummy, dummy, codes, dummy, 128, 2560, hc, 1, eps, st) ||
+        q4_gr_norm_rs_planes(dummy, nullptr, nullptr, dummy, dummy, codes, dummy, 128, 4096, hc, 1, eps, st)) {
+        std::fprintf(stderr, "FAIL gr_norm_planes: took an n_embd it does not handle\n");
+        std::exit(1);
+    }
+    std::printf("PASS gr_norm_planes (quantize_f32 of xn's bytes, r and 1/rms the same; write/no write, 5 shapes, "
+                "zero and NaN rows, scale padding)\n");
+}
+
+// The prompt pass's BF16 residual (q4_r_narrow's layout: a token's values at the start of its FP32 row): narrow and
+// widen round trip to the BF16 values; q4_gr_write_bf16, q4_gr_norm_rs_planes(r_bf16) and q4_gr_up_mean_tc(r_bf16)
+// bit for bit their FP32 kernels run on those values (the writes rounded to BF16 after the FP32 sum).
+// moe_sum_bf16(): the same bits as moe_sum() of the BF16 values (n_used rows a token, odd n too, a zero weight)
+void test_moe_sum_bf16(std::mt19937& rng, cudaStream_t st) {
+    struct Case { int n, n_used, rows; };
+    for (const Case c : {Case{2048, 8, 257}, Case{2050, 8, 3}, Case{7, 3, 5}}) {
+        const size_t nx = (size_t) c.rows * c.n_used * c.n;
+        auto x = rand_vec(nx, rng, 3.0f);
+        std::vector<uint16_t> xh(nx);
+        std::vector<float> xq(nx);
+        for (size_t i = 0; i < nx; ++i) xh[i] = bf16_rne_host(x[i]), xq[i] = bf16_to_float(xh[i]);
+        auto w = rand_vec((size_t) c.rows * c.n_used, rng, 1.0f);
+        w[1] = 0.0f;
+        auto acc = rand_vec((size_t) c.rows * c.n, rng, 1.0f);
+        float *dq, *dw, *da, *db;
+        uint16_t* dh;
+        ck(cudaMalloc(&dq, nx * 4), "m");
+        ck(cudaMalloc(&dh, nx * 2), "m");
+        ck(cudaMalloc(&dw, w.size() * 4), "m");
+        ck(cudaMalloc(&da, acc.size() * 4), "m");
+        ck(cudaMalloc(&db, acc.size() * 4), "m");
+        ck(cudaMemcpy(dq, xq.data(), nx * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(dh, xh.data(), nx * 2, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(dw, w.data(), w.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(da, acc.data(), acc.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(db, acc.data(), acc.size() * 4, cudaMemcpyHostToDevice), "c");
+        strata::poly::moe_sum(dq, dw, da, c.n, c.n_used, c.rows, st);
+        strata::poly::moe_sum_bf16(dh, dw, db, c.n, c.n_used, c.rows, st);
+        ck(cudaStreamSynchronize(st), "s");
+        std::vector<float> a(acc.size()), b(acc.size());
+        ck(cudaMemcpy(a.data(), da, a.size() * 4, cudaMemcpyDeviceToHost), "c");
+        ck(cudaMemcpy(b.data(), db, b.size() * 4, cudaMemcpyDeviceToHost), "c");
+        if (std::memcmp(a.data(), b.data(), a.size() * 4) != 0) {
+            std::fprintf(stderr, "FAIL moe_sum_bf16 (n=%d n_used=%d rows=%d)\n", c.n, c.n_used, c.rows);
+            std::exit(1);
+        }
+        for (void* p : {(void*) dq, (void*) dh, (void*) dw, (void*) da, (void*) db}) cudaFree(p);
+    }
+    std::printf("moe_sum_bf16: bit for bit moe_sum of the BF16 values\n");
+}
+
+// q4_moe_sum_gr_write_bf16(): the same bits as moe_sum_bf16() onto fo then q4_gr_write_bf16(), fo untouched
+void test_moe_sum_gr_write_bf16(std::mt19937& rng, cudaStream_t st) {
+    struct Case { int n_embd, n_used, hc, rows; };
+    for (const Case c : {Case{2048, 8, 4, 131}, Case{512, 3, 4, 2}, Case{256, 8, 2, 1}}) {
+        const int D = c.hc * c.n_embd;
+        const size_t nd = (size_t) c.rows * c.n_used * c.n_embd, nr = (size_t) c.rows * D;
+        std::vector<uint16_t> dh(nd), rh(nr * 2, 0);
+        for (auto& v : dh) v = bf16_rne_host(std::normal_distribution<float>(0.f, 2.f)(rng));
+        for (size_t t = 0; t < (size_t) c.rows; ++t)
+            for (int j = 0; j < D; ++j) rh[t * 2 * D + j] = bf16_rne_host(std::normal_distribution<float>(0.f, 1.5f)(rng));
+        auto w = rand_vec((size_t) c.rows * c.n_used, rng, 1.0f);
+        w[0] = 0.0f;
+        auto fo = rand_vec((size_t) c.rows * c.n_embd, rng, 1.0f);
+        auto inj = rand_vec((size_t) c.rows * c.hc, rng, 2.0f);
+        uint16_t* dd;
+        float *r1, *r2, *dw, *fo1, *fo2, *di;
+        ck(cudaMalloc(&dd, nd * 2), "m");
+        ck(cudaMalloc(&r1, nr * 4), "m");
+        ck(cudaMalloc(&r2, nr * 4), "m");
+        ck(cudaMalloc(&dw, w.size() * 4), "m");
+        ck(cudaMalloc(&fo1, fo.size() * 4), "m");
+        ck(cudaMalloc(&fo2, fo.size() * 4), "m");
+        ck(cudaMalloc(&di, inj.size() * 4), "m");
+        ck(cudaMemcpy(dd, dh.data(), nd * 2, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(r1, rh.data(), nr * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(r2, rh.data(), nr * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(dw, w.data(), w.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(fo1, fo.data(), fo.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(fo2, fo.data(), fo.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(di, inj.data(), inj.size() * 4, cudaMemcpyHostToDevice), "c");
+        strata::poly::moe_sum_bf16(dd, dw, fo1, c.n_embd, c.n_used, c.rows, st);
+        q4_gr_write_bf16(r1, fo1, di, c.n_embd, c.hc, c.rows, st);
+        const bool ran = q4_moe_sum_gr_write_bf16(r2, fo2, dd, dw, di, c.n_embd, c.n_used, c.hc, c.rows, st);
+        ck(cudaStreamSynchronize(st), "s");
+        std::vector<float> a(nr), b(nr), f2(fo.size());
+        ck(cudaMemcpy(a.data(), r1, nr * 4, cudaMemcpyDeviceToHost), "c");
+        ck(cudaMemcpy(b.data(), r2, nr * 4, cudaMemcpyDeviceToHost), "c");
+        ck(cudaMemcpy(f2.data(), fo2, f2.size() * 4, cudaMemcpyDeviceToHost), "c");
+        if (!ran || std::memcmp(a.data(), b.data(), nr * 4) != 0 || std::memcmp(f2.data(), fo.data(), fo.size() * 4) != 0) {
+            std::fprintf(stderr, "FAIL moe_sum_gr_write_bf16 (n_embd=%d n_used=%d hc=%d rows=%d)\n", c.n_embd, c.n_used,
+                         c.hc, c.rows);
+            std::exit(1);
+        }
+        for (void* p : {(void*) dd, (void*) r1, (void*) r2, (void*) dw, (void*) fo1, (void*) fo2, (void*) di}) cudaFree(p);
+    }
+    std::printf("moe_sum_gr_write_bf16: bit for bit moe_sum_bf16 + q4_gr_write_bf16\n");
+}
+
+void test_r_bf16(std::mt19937& rng, cudaStream_t st) {
+    int dev = 0, major = 0;
+    ck(cudaGetDevice(&dev), "dev");
+    ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
+    struct Case { int n_embd, rows; };
+    const Case cases[] = {{2048, 130}, {512, 300}, {256, 1}};
+    const int hc = 4, hc_lr = 256;
+    const float eps = 1e-6f;
+    for (const Case& c : cases) {
+        const int n_embd = c.n_embd, rows = c.rows, D = hc * n_embd;
+        const size_t nf = (size_t) rows * D;
+        auto r0 = rand_vec(nf, rng, 1.5f);
+        if (rows > 2) {
+            std::fill(r0.begin() + (size_t) D, r0.begin() + (size_t) D + n_embd, 0.0f);   // a zero stream
+            r0[(size_t) 2 * D + 5] = std::numeric_limits<float>::quiet_NaN();
+        }
+        std::vector<float> rq(nf);
+        std::vector<uint16_t> rh(nf);
+        for (size_t i = 0; i < nf; ++i) rh[i] = bf16_rne_host(r0[i]), rq[i] = bf16_to_float(rh[i]);
+        auto bo = rand_vec((size_t) rows * n_embd, rng, 1.0f);
+        auto pinj = rand_vec((size_t) rows * hc, rng, 2.0f);
+        auto wnorm = rand_vec((size_t) D, rng, 1.2f);
+        float *d_r, *d_r2, *d_bo, *d_pinj, *d_wn, *d_rs, *d_rs2;
+        ck(cudaMalloc(&d_r, nf * 4), "m");
+        ck(cudaMalloc(&d_r2, nf * 4), "m");
+        ck(cudaMalloc(&d_bo, bo.size() * 4), "m");
+        ck(cudaMalloc(&d_pinj, pinj.size() * 4), "m");
+        ck(cudaMalloc(&d_wn, wnorm.size() * 4), "m");
+        ck(cudaMalloc(&d_rs, (size_t) rows * hc * 4), "m");
+        ck(cudaMalloc(&d_rs2, (size_t) rows * hc * 4), "m");
+        ck(cudaMemcpy(d_bo, bo.data(), bo.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(d_pinj, pinj.data(), pinj.size() * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(d_wn, wnorm.data(), wnorm.size() * 4, cudaMemcpyHostToDevice), "c");
+        auto fail = [&](const char* what) {
+            std::fprintf(stderr, "FAIL r_bf16 %s (n_embd=%d rows=%d)\n", what, n_embd, rows);
+            std::exit(1);
+        };
+        auto halves = [&](const float* d) {   // each token's BF16 values at the start of its row
+            std::vector<uint16_t> h(nf);
+            ck(cudaMemcpy2D(h.data(), (size_t) D * 2, d, (size_t) D * 4, (size_t) D * 2, (size_t) rows,
+                            cudaMemcpyDeviceToHost), "c");
+            return h;
+        };
+        auto floats = [&](const float* d) {
+            std::vector<float> h(nf);
+            ck(cudaMemcpy(h.data(), d, nf * 4, cudaMemcpyDeviceToHost), "c");
+            return h;
+        };
+        auto same_f = [](const std::vector<float>& a, const std::vector<float>& b) {
+            return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
+        };
+        auto narrowed = [&]() {
+            ck(cudaMemcpy(d_r, r0.data(), nf * 4, cudaMemcpyHostToDevice), "c");
+            if (!q4_r_narrow(d_r, n_embd, hc, rows, st)) fail("narrow refused");
+        };
+        // 1. narrow / widen
+        narrowed();
+        ck(cudaStreamSynchronize(st), "sync");
+        if (halves(d_r) != rh) fail("narrow");
+        q4_r_widen(d_r, n_embd, hc, rows, st);
+        ck(cudaStreamSynchronize(st), "sync");
+        if (!same_f(floats(d_r), rq)) fail("widen");
+        // 2. the write: bf16(fp32 write of the BF16 values)
+        narrowed();
+        q4_gr_write_bf16(d_r, d_bo, d_pinj, n_embd, hc, rows, st);
+        ck(cudaMemcpy(d_r2, rq.data(), nf * 4, cudaMemcpyHostToDevice), "c");
+        q4_gr_write(d_r2, d_bo, d_pinj, n_embd, hc, rows, st);
+        ck(cudaStreamSynchronize(st), "sync");
+        std::vector<uint16_t> wh(nf);
+        {
+            const auto w = floats(d_r2);
+            for (size_t i = 0; i < nf; ++i) wh[i] = bf16_rne_host(w[i]);
+        }
+        if (halves(d_r) != wh) fail("gr_write_bf16");
+        // 3. the norm's int8 rows, with and without the write
+        const size_t act_b = prefill_q8::act_bytes(rows, D);
+        const int64_t sc_ld = prefill_q8::act_scale_ld(rows);
+        void *d_act, *d_act2;
+        ck(cudaMalloc(&d_act, act_b), "m");
+        ck(cudaMalloc(&d_act2, act_b), "m");
+        auto bytes = [&](const void* d, size_t b) {
+            std::vector<uint8_t> h(b);
+            ck(cudaMemcpy(h.data(), d, b, cudaMemcpyDeviceToHost), "c");
+            return h;
+        };
+        for (int write = 0; write < 2; ++write) {
+            narrowed();
+            std::vector<float> ref(nf);   // the values the norm reads: the BF16 rows, after the BF16 write
+            for (size_t i = 0; i < nf; ++i) ref[i] = write ? bf16_to_float(wh[i]) : rq[i];
+            ck(cudaMemcpy(d_r2, ref.data(), nf * 4, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemset(d_act, 0x5a, act_b), "s");
+            ck(cudaMemset(d_act2, 0x5a, act_b), "s");
+            prefill_q8::zero_act_scale_tail(d_act, rows, D, st);
+            prefill_q8::zero_act_scale_tail(d_act2, rows, D, st);
+            const bool ok = q4_gr_norm_rs_planes(d_r, write ? d_bo : nullptr, write ? d_pinj : nullptr, d_wn, d_rs,
+                                                 static_cast<int8_t*>(d_act), prefill_q8::act_scales(d_act, rows, D), sc_ld,
+                                                 n_embd, hc, rows, eps, st, true) &&
+                            q4_gr_norm_rs_planes(d_r2, nullptr, nullptr, d_wn, d_rs2, static_cast<int8_t*>(d_act2),
+                                                 prefill_q8::act_scales(d_act2, rows, D), sc_ld, n_embd, hc, rows, eps, st);
+            ck(cudaStreamSynchronize(st), "sync");
+            if (!ok || bytes(d_act, act_b) != bytes(d_act2, act_b) ||
+                bytes(d_rs, (size_t) rows * hc * 4) != bytes(d_rs2, (size_t) rows * hc * 4))
+                fail(write ? "norm planes (write)" : "norm planes");
+            if (write && halves(d_r) != wh) fail("norm planes' write");
+        }
+        cudaFree(d_act);
+        cudaFree(d_act2);
+        // 4. the up projection + gate mean reading the BF16 rows (sm_80+)
+        if (major >= 8) {
+            auto lo_f = rand_vec((size_t) rows * hc_lr, rng, 1.0f), wup_f = rand_vec((size_t) D * hc_lr, rng, 0.08f);
+            auto rs_h = rand_vec((size_t) rows * hc, rng, 0.5f);
+            for (float& v : rs_h) v = std::fabs(v) + 0.1f;
+            std::vector<uint16_t> lob(lo_f.size()), wup(wup_f.size());
+            for (size_t i = 0; i < lob.size(); ++i) lob[i] = bf16_rne_host(lo_f[i]);
+            for (size_t i = 0; i < wup.size(); ++i) wup[i] = bf16_rne_host(wup_f[i]);
+            uint16_t *d_lob, *d_wup;
+            float *d_m, *d_m2;
+            void *d_q, *d_q2;
+            const size_t mq_b = (size_t) rows * strata::kernels::native_q8_1_bytes(n_embd);
+            ck(cudaMalloc(&d_lob, lob.size() * 2), "m");
+            ck(cudaMalloc(&d_wup, wup.size() * 2), "m");
+            ck(cudaMalloc(&d_m, (size_t) rows * n_embd * 4), "m");
+            ck(cudaMalloc(&d_m2, (size_t) rows * n_embd * 4), "m");
+            ck(cudaMalloc(&d_q, mq_b), "m");
+            ck(cudaMalloc(&d_q2, mq_b), "m");
+            ck(cudaMemcpy(d_lob, lob.data(), lob.size() * 2, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(d_wup, wup.data(), wup.size() * 2, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(d_rs, rs_h.data(), rs_h.size() * 4, cudaMemcpyHostToDevice), "c");
+            narrowed();
+            ck(cudaMemcpy(d_r2, rq.data(), nf * 4, cudaMemcpyHostToDevice), "c");
+            for (int quant = 0; quant < 2; ++quant) {
+                ck(cudaMemset(d_q, 0, mq_b), "s");
+                ck(cudaMemset(d_q2, 0, mq_b), "s");
+                const bool ok = q4_gr_up_mean_tc(d_lob, d_wup, d_r, d_rs, d_wn, d_m, quant ? d_q : nullptr, rows, n_embd, hc,
+                                                 hc_lr, st, true) &&
+                                q4_gr_up_mean_tc(d_lob, d_wup, d_r2, d_rs, d_wn, d_m2, quant ? d_q2 : nullptr, rows, n_embd,
+                                                 hc, hc_lr, st);
+                ck(cudaStreamSynchronize(st), "sync");
+                if (!ok || bytes(d_m, (size_t) rows * n_embd * 4) != bytes(d_m2, (size_t) rows * n_embd * 4) ||
+                    bytes(d_q, mq_b) != bytes(d_q2, mq_b))
+                    fail(quant ? "up mean (q8_1)" : "up mean");
+            }
+            for (void* p : {(void*) d_lob, (void*) d_wup, (void*) d_m, (void*) d_m2, d_q, d_q2}) cudaFree(p);
+        }
+        for (void* p : {(void*) d_r, (void*) d_r2, (void*) d_bo, (void*) d_pinj, (void*) d_wn, (void*) d_rs, (void*) d_rs2})
+            cudaFree(p);
+    }
+    float* dummy = nullptr;
+    if (q4_r_narrow(dummy, 4096, 4, 1, st)) {
+        std::fprintf(stderr, "FAIL r_bf16: narrow took hc * n_embd > 8192\n");
+        std::exit(1);
+    }
+    std::printf("PASS r_bf16 (narrow/widen, gr_write, norm planes with/without write, up mean +q8_1: bit for bit the FP32 "
+                "kernels on the BF16 values; 3 shapes, zero and NaN streams)\n");
 }
 
 // STRATA_POLY_HC_UP_FUSED's kernels: q4_gr_norm_rs_quant (the norm kernels' bits, plus each row's inverse RMS), the
@@ -7216,6 +7540,10 @@ int main(int argc, char** argv) {
     test_gr_kernels(rng, st);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     test_gr_up_mean_tc(rng, st);
+    test_gr_norm_planes(rng, st);
+    test_r_bf16(rng, st);
+    test_moe_sum_bf16(rng, st);
+    test_moe_sum_gr_write_bf16(rng, st);
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     test_cuda_gr_prefill_opt(rng, st);
 #endif

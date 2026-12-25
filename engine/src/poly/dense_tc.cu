@@ -17,6 +17,7 @@
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
 #include <cuda_bf16.h>
 #endif
@@ -179,6 +180,18 @@ f32_to_bf16_shgate_kernel(const float4* __restrict__ src,
         for (int w = 0; w < nwaves; ++w) sum += smem[w];
         sg_out[row] = sum;
     }
+}
+
+__global__ void __launch_bounds__(256)
+f32_to_f16_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] = __half_as_ushort(__float2half_rn(src[i]));
+}
+
+void launch_f32_to_f16(const float* src, uint16_t* dst, size_t count, void* stream) {
+    if (count == 0) return;
+    f32_to_f16_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, cs(stream)>>>(src, dst, count);
 }
 
 void launch_f32_to_bf16(const float* src, uint16_t* dst, size_t count, void* stream) {
@@ -428,6 +441,14 @@ bool gemm_bf16_f32(void* blas, const uint16_t* w_bf16, const uint16_t* x_bf16, f
         y_f32, CUDA_R_32F, ldc,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 #endif
+    return st == CUBLAS_STATUS_SUCCESS;
+}
+
+bool gemm_f16_f32(void* blas, const uint16_t* w_f16, const uint16_t* x_f16, float* y_f32, int m, int n, int k, int ldc) {
+    const float alpha = 1.0f, beta = 0.0f;
+    const cublasStatus_t st = cublasGemmEx(static_cast<cublasHandle_t>(blas), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha,
+                                           w_f16, CUDA_R_16F, k, x_f16, CUDA_R_16F, k, &beta, y_f32, CUDA_R_32F, ldc,
+                                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
     return st == CUBLAS_STATUS_SUCCESS;
 }
 
@@ -913,6 +934,33 @@ bool DenseTc::mul_q8_requant_prepared(int ggml_type, const void* w, float scale,
     return true;
 }
 
+void DenseTc::note_decoded(int n_in) noexcept {
+    if (!keep_ || n_in <= 0) return;
+    note_bf16_in_ = std::max(note_bf16_in_, n_in);
+    note_bf16_w_ = std::max(note_bf16_w_, w_cap_bytes_);
+}
+
+bool DenseTc::mul_decoded_f16(void* blas, int n_in, int n_out, const float* x, int n, float* y, int ldy, int align,
+                              const std::function<void(int, int, uint16_t*)>& decode, bool convert_x, void* stream,
+                              uint16_t* keep, bool kept) {
+    if (!sm80_ || !enabled() || !blas || !x || !y || n < 1 || n_in < 1 || n_out < 1 || align < 1) return false;
+    const size_t need_x = (size_t) n * (size_t) n_in * sizeof(uint16_t);
+    if (!convert_x && (!x_bf16_ || need_x > x_bytes_)) return false;
+    if (!ensure_x(need_x, stream)) return false;
+    const size_t row_bytes = (size_t) n_in * sizeof(uint16_t);
+    int tile = (int) (std::max(w_bytes_, w_cap_bytes_) / row_bytes) / align * align;
+    tile = std::min(n_out, std::max(tile, align));
+    if (!ensure_w((size_t) tile * row_bytes, stream)) return false;
+    if (convert_x) launch_f32_to_f16(x, x_bf16_, (size_t) n * (size_t) n_in, stream);
+    for (int row0 = 0; row0 < n_out; row0 += tile) {
+        const int m = std::min(tile, n_out - row0);
+        uint16_t* const w = keep ? keep + (size_t) row0 * n_in : w_bf16_;
+        if (!kept) decode(row0, m, w);
+        if (!gemm_f16_f32(blas, w, x_bf16_, y + row0, m, n, n_in, ldy)) return false;
+    }
+    return true;
+}
+
 bool DenseTc::mul_prepared(void* blas, int ggml_type, const void* w, float scale,
                            int n_in, int n_out, float* y, int n, void* stream) {
     if (!blas || !w || !y || !x_bf16_) return false;
@@ -952,6 +1000,23 @@ bool DenseTc::mul_prepared(void* blas, int ggml_type, const void* w, float scale
     return true;
 }
 
+void* DenseTc::q8_act_for(const float* x, int n, int n_in, void* stream) noexcept {
+    pre_x_ = nullptr;
+    if (!sm80_ || !enabled() || !prefill_q8::q8_tc_enabled() || !x || n < 32 || n_in < 64 || (n_in % 32) != 0)
+        return nullptr;
+    if (!ensure_q8_act(prefill_q8::act_bytes(n, n_in), stream)) return nullptr;
+    prefill_q8::zero_act_scale_tail(q8_act_, n, n_in, stream);
+    pre_x_ = x, pre_n_ = n, pre_in_ = n_in;
+    return q8_act_;
+}
+
+bool DenseTc::quantize_act(const float* x, int n, int n_in, void* stream) {
+    const bool pre = pre_x_ && pre_x_ == x && pre_n_ == n && pre_in_ == n_in;
+    pre_x_ = nullptr;
+    if (!pre) prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
+    return true;
+}
+
 bool DenseTc::mul_q8_planes_multi(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
                                   int n_seg, int n_in, const float* x, int n, void* stream) {
     if (!sm80_ || !enabled() || !prefill_q8::q8_tc_enabled()) return false;
@@ -969,7 +1034,7 @@ bool DenseTc::mul_q8_planes_multi(const void* const* ws, const float* scales, co
     const size_t need_act = prefill_q8::act_bytes(n, n_in);
     if (!ensure_q8_act(need_act, stream) || !ensure_q8_wscale(total_sc, stream)) return false;
 
-    prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
+    if (!quantize_act(x, n, n_in, stream)) return false;
     prefill_q8::Segment segs[prefill_q8::kMaxSegments];
     uint8_t* sc_base = reinterpret_cast<uint8_t*>(q8_wscale_);
     for (int i = 0; i < n_seg; ++i) {
@@ -1032,14 +1097,13 @@ bool DenseTc::mul(void* blas, int ggml_type, const void* w, int n_in, int n_out,
                               prefill_q8::scale_plane_bytes(min_tile, n_in))) {
             return false;
         }
-        prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
+        quantize_act(x, n, n_in, stream);   // (q8_act_for()'s rows, when they are x's)
         return mul_q8_requant_prepared(ggml_type, w, 1.0f, n_in, n_out, y, n, stream);
     }
     if (!blas) return false;
     if (ggml_type == kTypeQ8_0_Id && prefill_q8::q8_tc_enabled()) {
         const size_t need_act = prefill_q8::act_bytes(n, n_in);
-        if (!ensure_q8_act(need_act, stream)) return false;
-        prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
+        if (!ensure_q8_act(need_act, stream) || !quantize_act(x, n, n_in, stream)) return false;
         return prefill_q8::gemm_q8_0(w, n_out, n_in, q8_act_, n, y, n_out,
                                      prefill_q8::Epilogue::Store, stream, 1.0f);
     }
@@ -1107,7 +1171,7 @@ bool DenseTc::mul_pair(void* blas,
             const size_t sc2_off = (sc1_bytes + 15u) & ~size_t(15u);
             const size_t total_sc = sc2_off + prefill_q8::scale_plane_bytes(n_out2, n_in);
             if (ensure_q8_req(total_w, total_sc, stream)) {
-                prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
+                quantize_act(x, n, n_in, stream);   // (q8_act_for()'s rows, when they are x's)
                 int8_t* w2_codes = q8_req_w_ + w2_off;
                 uint16_t* w2_sc = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(q8_req_sc_) + sc2_off);
                 dense_q8_requant::dequant_to_q8_planes(type1, w1, 0, n_out1, n_in, q8_req_w_, q8_req_sc_, stream);
@@ -1125,7 +1189,7 @@ bool DenseTc::mul_pair(void* blas,
                               prefill_q8::scale_plane_bytes(min_rows, n_in))) {
             return false;
         }
-        prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
+        quantize_act(x, n, n_in, stream);   // (q8_act_for()'s rows, when they are x's)
         if (!mul_q8_requant_prepared(type1, w1, scale1, n_in, n_out1, y1, n, stream)) return false;
         return mul_q8_requant_prepared(type2, w2, scale2, n_in, n_out2, y2, n, stream);
     }
@@ -1144,7 +1208,7 @@ bool DenseTc::mul_pair(void* blas,
                               prefill_q8::scale_plane_bytes(min_r, n_in))) {
             return false;
         }
-        prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
+        quantize_act(x, n, n_in, stream);   // (q8_act_for()'s rows, when they are x's)
         auto run_q8_native = [&](int ty, const void* w, float sc, int n_out, float* y) -> bool {
             if (ty == kTypeQ8Planes_Id) {
                 prefill_q8::transpose_scales(prefill_q8::q8_planes_scales(w, n_out, n_in),
@@ -1168,8 +1232,7 @@ bool DenseTc::mul_pair(void* blas,
     // Fused W8A8 Q8_0 pair: quantize X once, run both matrices in a single segmented INT8 TC GEMM launch.
     if (type1 == kTypeQ8_0_Id && type2 == kTypeQ8_0_Id && prefill_q8::q8_tc_enabled()) {
         const size_t need_act = prefill_q8::act_bytes(n, n_in);
-        if (!ensure_q8_act(need_act, stream)) return false;
-        prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
+        if (!ensure_q8_act(need_act, stream) || !quantize_act(x, n, n_in, stream)) return false;
         const prefill_q8::Q80Segment segs[2] = {
             {w1, n_out1, y1, n_out1, scale1},
             {w2, n_out2, y2, n_out2, scale2},
@@ -1227,7 +1290,7 @@ bool DenseTc::mul_q8_0_pair(const void* w1, float scale1, int n_out1,
     const size_t need_act = prefill_q8::act_bytes(n, n_in);
     if (!ensure_q8_act(need_act, stream)) return false;
 
-    prefill_q8::quantize_f32(x, n, n_in, n_in, q8_act_, stream);
+    quantize_act(x, n, n_in, stream);   // (q8_act_for()'s rows, when they are x's)
     const prefill_q8::Q80Segment segs[2] = {
         {w1, n_out1, y1, n_out1, scale1},
         {w2, n_out2, y2, n_out2, scale2},

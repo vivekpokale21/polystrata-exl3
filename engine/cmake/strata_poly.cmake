@@ -329,7 +329,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND STRATA_ENABLE_CUDA)
   endif()
 endif()
 
-include(${CMAKE_CURRENT_SOURCE_DIR}/src/poly/exl3/exl3.cmake)   # EXL3 matrices (fork)
+include(${CMAKE_CURRENT_SOURCE_DIR}/src/poly/fork/fork.cmake)   # the fork's EXL3 matrices and engine parts
 strata_poly_exl3_kernels()
 
 # ---- strata-poly: GLM 5.3 Flash (llama.cpp's glm5-next), read from its GGUF ----
@@ -1638,4 +1638,5 @@ foreach(_t IN LISTS _strata_poly_gpu_targets)
     set_target_properties(${_t} PROPERTIES JOB_POOL_COMPILE strata_poly_gpu)
   endif()
 endforeach()
+strata_poly_fork_attach()
 endmacro()

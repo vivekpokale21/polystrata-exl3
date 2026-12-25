@@ -341,6 +341,8 @@ void route_rows_consensus(const float* logits, const void* const* slots, int n_e
 /// acc[t] += sum over k < n_used of w[t * n_used + k] * x[t * n_used + k], for rows of n values: a token's
 /// weighted experts added to its row.
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
+/// moe_sum() of x as BF16 rows (uint16_t, n a row): the same order of sums, the same bits as moe_sum() of their values
+void moe_sum_bf16(const uint16_t* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
 #if defined(STRATA_GPU_SYCL)
 /// moe_sum() of x as halves (Mmq::mul_half()'s rows), the same order of sums
 void moe_sum_half(const void* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
