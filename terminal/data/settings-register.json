@@ -8962,6 +8962,72 @@
    "retire_after": "",
    "retired_in": ""
   },
+ {
+  "name": "STRATA_EXL3_DECODE",
+  "backends": [
+   "cuda-hip"
+  ],
+  "reads": [
+   {
+    "file": "engine/src/kernels/cuda/exl3.cu",
+    "line": 1283,
+    "backend": "cuda-hip",
+    "fn": "getenv"
+   }
+  ],
+  "parse": "string",
+  "default_state": null,
+  "code_default": null,
+  "engine_sets": [],
+  "engine_defaults": [],
+  "launch_files": [],
+  "launch_sets": [],
+  "launch_reads": [],
+  "doc_mentions": [],
+  "first_commit": "",
+  "first_date": "",
+  "since": "",
+  "last_commit": "",
+  "last_date": "",
+  "status": "research",
+  "owner": "kernels/cuda",
+  "note": "EXL3 decode kernels: legacy (the default before sm_80) or new, to A/B on any NVIDIA GPU",
+  "retire_after": "",
+  "retired_in": ""
+ },
+ {
+  "name": "STRATA_EXL3_LAUNCH_CHECK",
+  "backends": [
+   "cuda-hip"
+  ],
+  "reads": [
+   {
+    "file": "engine/src/kernels/cuda/exl3_launch.cuh",
+    "line": 13,
+    "backend": "cuda-hip",
+    "fn": "getenv"
+   }
+  ],
+  "parse": "flag",
+  "default_state": null,
+  "code_default": null,
+  "engine_sets": [],
+  "engine_defaults": [],
+  "launch_files": [],
+  "launch_sets": [],
+  "launch_reads": [],
+  "doc_mentions": [],
+  "first_commit": "",
+  "first_date": "",
+  "since": "",
+  "last_commit": "",
+  "last_date": "",
+  "status": "research",
+  "owner": "kernels/cuda",
+  "note": "debug: report a failed EXL3 kernel launch at its call site",
+  "retire_after": "",
+  "retired_in": ""
+ },
   {
    "name": "STRATA_EXPDEC",
    "backends": [
