@@ -9,5 +9,13 @@ macro(strata_poly_fork_attach)
     # its planes norm and BF16 residual tests quantize through prefill_q8
     target_sources(poly_qwen4_test PRIVATE src/poly/prefill_q8_gemm.cu)
   endif()
+  if(STRATA_BUILD_TESTS AND STRATA_BUILD_POLY)
+    # Qwen4's PLE fast keep-alive: a page every period while poked, none past the window or stop()
+    add_executable(poly_ple_keepalive_test src/poly/fork/ple_keepalive_test.cpp)
+    target_include_directories(poly_ple_keepalive_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(poly_ple_keepalive_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME poly_ple_keepalive_test COMMAND poly_ple_keepalive_test)
+    set_tests_properties(poly_ple_keepalive_test PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
 endmacro()
 
