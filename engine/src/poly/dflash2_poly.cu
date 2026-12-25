@@ -4119,6 +4119,7 @@ struct DFlash2Drafter::Impl {
 
     const void* head_w = nullptr;
     uint32_t head_type = 0;
+    DFlash2Drafter::HeadFn head_fn;   // set_head_fn(): the target computes the head's logits
     int64_t n_dvocab = 0;
     float head_scale = 1.0f;
     int32_t* dvocab = nullptr;       // owned if draft_vocab provided
@@ -5243,7 +5244,9 @@ struct DFlash2Drafter::Impl {
                 if (q4_head != nullptr) {
                     q4_draft_head_gemv(q4_head, mask_rows, q4_act, logits, N, n_dvocab, ndraft, head_scale, st);
                 } else {
-                    if (head_type == 0u) {
+                    if (head_fn) {
+                        head_fn(mask_rows, ndraft, logits, n_dvocab, (void*) st);
+                    } else if (head_type == 0u) {
                         gemv_f32(static_cast<const float*>(head_w), mask_rows, logits, N, (int) n_dvocab, (int) n_dvocab,
                                  ndraft, st);
                     } else if (head_type == 30u) {
@@ -6318,7 +6321,12 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
         err = "dflash2_poly: invalid head_w_dev or head_rows";
         return false;
     }
-    if (impl_->head_q4) {
+    if (impl_->head_fn) {
+        if (impl_->head_q4 || !draft_vocab.empty()) {
+            err = "dflash2_poly: a head the target computes (set_head_fn) takes no Q4 draft head and no draft vocabulary";
+            return false;
+        }
+    } else if (impl_->head_q4) {
         if (!q4_draft_head_type_supported(head_type)) {
             err = "dflash2_poly: head_q4 does not support head GGUF type " + std::to_string(head_type);
             return false;
@@ -6419,7 +6427,7 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
     }
 
     bool used_screen = false;
-    if (impl_->head_screen && !impl_->head_q4 && draft_head_screen_supported(head_type, N)) {
+    if (impl_->head_screen && !impl_->head_q4 && !impl_->head_fn && draft_head_screen_supported(head_type, N)) {
         const size_t dv_bytes = draft_vocab.size() * sizeof(int32_t);
         const bool borrow_shared = (impl_->ext_screen_table != nullptr && draft_vocab.empty());
         const size_t tbl_bytes = borrow_shared ? 0u : draft_head_screen_bytes(N, active_rows);
@@ -6580,6 +6588,10 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
     impl_->head_scale = head_scale;
     impl_->bound_head = true;
     return true;
+}
+
+void DFlash2Drafter::set_head_fn(HeadFn fn) {
+    if (impl_) impl_->head_fn = std::move(fn);
 }
 
 void DFlash2Drafter::set_shared_screen_table(const void* tbl) {

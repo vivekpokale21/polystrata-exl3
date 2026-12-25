@@ -143,6 +143,13 @@ public:
     void set_shared_screen_table(const void*) {}
 #endif
 
+    /// A head whose rows the drafter's kernels do not read (an EXL3 output matrix): the target computes
+    /// logits[r * rows + j] = (row j of its head) . (row r of x) for the head's first `rows` rows and n rows of x
+    /// (hidden_size floats apart), launched on `stream` (the drafter's cudaStream_t, also inside its graphs).
+    /// Set before bind_head(), which then takes head_type as given and reads none of the head's bytes.
+    using HeadFn = std::function<void(const float* x, int n, float* logits, int64_t rows, void* stream)>;
+    void set_head_fn(HeadFn fn);
+
     /// Reset KV ring (invalidates all prior context slots via epoch increment).
     void reset();
 

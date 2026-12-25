@@ -23,6 +23,7 @@
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
+#include "fork/ple_keepalive.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #if !defined(STRATA_GPU_METAL)
 #include "qwen4_kernels.hpp"
@@ -953,6 +954,12 @@ private:
     strata::ngram::PleReader::Ticket ple_ahead_tk_[kPleAhead];   ///< the reads ple_read_ahead() has out
     int32_t ple_ahead_tok_[kPleAhead] = {};                      ///< the window's tokens read ahead, from pos_
     int ple_ahead_n_ = 0;                                        ///< tickets out
+    // issue_step(): a decode token's rows, asked for before the host work ahead of begin_step(); prepare_ple()
+    // takes them when its own rows for that position are the same, and reads them itself otherwise
+    std::vector<uint8_t> ple_early_raw_;                         ///< their landing place, ple_n_heads_ rows
+    std::vector<uint32_t> ple_early_rows_;                       ///< the rows asked for
+    strata::ngram::PleReader::Ticket ple_early_tk_;
+    int64_t ple_early_pos_ = -1;                                 ///< the position they are for; -1: none out
     int ple_ahead_next_ = 0;                                     ///< the window's next token to read ahead
     int ple_ahead_mode_ = 0;                                     ///< STRATA_QWEN4_PLE_AHEAD: -1=off, 0=auto, +1=on
     struct PleChunk {
@@ -1550,6 +1557,8 @@ private:
     std::vector<uint8_t> df2_ring_save_tmp_;
 #endif
 #endif
+
+#include "fork/qwen4_fork.inc"
 };
 
 }  // namespace strata::poly
