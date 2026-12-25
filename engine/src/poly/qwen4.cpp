@@ -107,9 +107,9 @@ namespace strata::poly {
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
 namespace {
-// A prompt batch's HC up projection fused with the gate mean (gr_up_fused()): STRATA_POLY_HC_UP_FUSED=1.
+// A prompt batch's HC up projection fused with the gate mean (gr_up_fused()): STRATA_POLY_HC_UP_FUSED=0 off.
 bool hc_up_fused_switch() {
-    static const bool on = [] { const char* e = std::getenv("STRATA_POLY_HC_UP_FUSED"); return e && e[0] == '1'; }();
+    static const bool on = [] { const char* e = std::getenv("STRATA_POLY_HC_UP_FUSED"); return !(e && e[0] == '0'); }();
     return on;
 }
 }  // namespace

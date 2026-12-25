@@ -2,8 +2,9 @@
 //
 // exl3_: the model has EXL3 routed experts or dense matrices.  The engine's prompt and generation changes made for
 // them (BF16 residual, GR planes, read groups, two-layer staging of 3-8 packs, PLE rows ahead, the read end's handle
-// handover and single grow, the caller off the workers' cores, and the opt-in STAGE_GUESS / LAST_NO_SETTLE /
-// RES_CARD / CPU_PREFETCH) are theirs: a GGUF-only model runs as upstream's engine does.
+// handover and single grow, the caller off the workers' cores, STAGE_GUESS / LAST_NO_SETTLE / RES_CARD (on unless
+// =0) and the opt-in CPU_PREFETCH) are theirs.  A GGUF-only model runs as upstream's engine does, but for Qwen4's
+// fused HC up and gate mean (STRATA_POLY_HC_UP_FUSED, on unless =0) and wide dequantization on sm_89.
 bool exl3_ = false;
 
 // ---- EXL3 experts and dense matrices

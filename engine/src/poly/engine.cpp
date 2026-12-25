@@ -15404,7 +15404,7 @@ void Engine::end_read(bool allow_refill) {
         // experts on their way back not waited for (run()).  Only the end_read() that ends a read (gives its lent
         // buffers back) asks: window() and burst_window() call end_read() before every verify, and a deferred call
         // does not finish the loan return, so asking there would defer every drafted call and stop the swaps.
-        static const bool no_settle = std::getenv("STRATA_POLY_LAST_NO_SETTLE") != nullptr &&
+        static const bool no_settle = std::getenv("STRATA_POLY_LAST_NO_SETTLE") == nullptr ||
                                       std::atoi(std::getenv("STRATA_POLY_LAST_NO_SETTLE")) != 0;
         defer_settle_ = no_settle && exl3_ && unmapped_any && loan_ret_.active();
         if (next_) next_->end_read(allow_refill);
@@ -29653,12 +29653,12 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 #else
     const bool spare = !ahead && (metal_ring ? opt_.cpu_share > 0 : opt_.cpu_share != 0) && !all_cached();   // the CPU may take some (below)
 #endif
-    // STRATA_POLY_STAGE_GUESS=K: a batch below the ahead size, with a CPU share, guesses the next MoE layer's experts
+    // STRATA_POLY_STAGE_GUESS=K (default 1; 0: off): a batch below the ahead size, with a CPU share, guesses the next MoE layer's experts
     // from this layer's FFN input (its router on xn_) and copies up to K of the missing ones the guess gives the most
     // rows into the staging buffer on the upload stream once this layer is done with it: the copy runs through the
     // layer's end and the next layer's attention, when the link idles.  The next call takes them as its first round,
     // already on the card, and splits only the other missing experts between the CPU and the staging.
-    static const int guess_k = std::getenv("STRATA_POLY_STAGE_GUESS") ? std::atoi(std::getenv("STRATA_POLY_STAGE_GUESS")) : 0;
+    static const int guess_k = std::getenv("STRATA_POLY_STAGE_GUESS") ? std::atoi(std::getenv("STRATA_POLY_STAGE_GUESS")) : 1;
     static const int guess_min = std::getenv("STRATA_POLY_STAGE_GUESS_MIN") ? std::atoi(std::getenv("STRATA_POLY_STAGE_GUESS_MIN")) : 2;
     const int guess_j = il + 1 < n_layer_ && layers_[(size_t) il + 1].moe ? il + 1 : -1;
     const bool guess_now = guess_k > 0 && exl3_ && spare && !ahead && !ring && n >= kStageRows && up_ && ev_ahead_ && ev_free_ &&
@@ -40074,11 +40074,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     if (groups) return read_groups(marks, n_marks, turn, n);
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
     const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * (size_t) buf_rows_ * e_row;   // a call's rows of r_
-    // STRATA_POLY_RES_CARD=1 (an EXL3 model): a read of more packs than r_ holds keeps every pack's rows on the card,
+    // STRATA_POLY_RES_CARD (an EXL3 model; =0 off): a read of more packs than r_ holds keeps every pack's rows on the card,
     // in VRAM the expert cache lends it (lend_map(), given back at end_read()), where they would go to pinned memory
     // and back each layer, waiting on the bus behind the layer's experts.  Up to STRATA_POLY_RES_CARD_MIB (default
     // 2048) of rows.
-    static const bool res_card_env = std::getenv("STRATA_POLY_RES_CARD") && std::atoi(std::getenv("STRATA_POLY_RES_CARD"));
+    static const bool res_card_env = !std::getenv("STRATA_POLY_RES_CARD") || std::atoi(std::getenv("STRATA_POLY_RES_CARD"));
     static const size_t res_card_most = (size_t) std::max(0, std::getenv("STRATA_POLY_RES_CARD_MIB")
         ? std::atoi(std::getenv("STRATA_POLY_RES_CARD_MIB")) : 2048) << 20;
     float* const r_base = r_;
