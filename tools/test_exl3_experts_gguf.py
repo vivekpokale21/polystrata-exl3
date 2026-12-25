@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Unit tests for tools/exl3_experts_gguf.py on small synthetic files (no model, no GPU, no third-party package).
+
+A two-layer qwen4exp GGUF (layer 0 a gated delta net layer, layer 1 the MTP layer) and an EXL3 directory of random
+trellis bytes: the output's EXL3 tensors are checked against a reference written here from the format's definition
+(band-major tiles, suh then svh in the tiles' padding, value heads in llama.cpp's order), and every other tensor and
+KV against the input."""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'exl3_experts_gguf.py')
+sys.path.insert(0, os.path.dirname(TOOL))
+import exl3_experts_gguf as conv  # noqa: E402
+
+EMBD, N_EXPERT, FF = 2048, 2, 512
+N_K, N_V, DV = 2, 4, 128          # delta net: 2 key heads, 4 value heads of 128 (r = 2: the order moves)
+INNER, QK = N_V * DV, 256         # value width; q + k width of in_proj_qkv
+PLACEHOLDER = 32                  # bytes of every input tensor (the tool copies by offsets; dims are not checked)
+
+
+def write_gguf(path, kvs, tensors):
+    """kvs: (key, type, packed value); tensors: (name, dims, type).  Each tensor PLACEHOLDER bytes of its own."""
+    with open(path, 'wb') as f:
+        f.write(struct.pack('<4sIQQ', b'GGUF', 3, len(tensors), len(kvs)))
+        for key, vtype, raw in kvs:
+            f.write(struct.pack('<Q', len(key)) + key.encode() + struct.pack('<I', vtype) + raw)
+        for i, (name, dims, ttype) in enumerate(tensors):
+            f.write(struct.pack('<Q', len(name)) + name.encode() + struct.pack('<I', len(dims)) +
+                    struct.pack(f'<{len(dims)}Q', *dims) + struct.pack('<IQ', ttype, i * PLACEHOLDER))
+        f.write(bytes((-f.tell()) % 32))
+        for i in range(len(tensors)):
+            f.write(bytes([i % 251 + 1]) * PLACEHOLDER)
+
+
+def u32(v):
+    return 4, struct.pack('<I', v)
+
+
+class Exl3Dir:
+    """An EXL3 checkpoint's tensors (trellis, suh, svh, mul1 a matrix), written as one .safetensors file."""
+
+    def __init__(self, rng):
+        self.rng, self.mats, self.blobs = rng, {}, {}
+
+    def add(self, prefix, k, n, k2):
+        tr = self.rng.randbytes(k // 16 * n // 16 * 16 * k2)
+        suh, svh = self.rng.randbytes(2 * k), self.rng.randbytes(2 * n)
+        self.mats[prefix] = (k, n, k2, tr, suh, svh)
+
+    def write(self, directory):
+        header, data = {}, bytearray()
+        for prefix, (k, n, k2, tr, suh, svh) in self.mats.items():
+            for part, dtype, shape, raw in (('trellis', 'I16', [k // 16, n // 16, 8 * k2], tr),
+                                            ('suh', 'F16', [k], suh), ('svh', 'F16', [n], svh),
+                                            ('mul1', 'I32', [], struct.pack('<I', conv.MUL1))):
+                header[f'{prefix}.{part}'] = {'dtype': dtype, 'shape': shape,
+                                              'data_offsets': [len(data), len(data) + len(raw)]}
+                data += raw
+        h = json.dumps(header).encode()
+        with open(os.path.join(directory, 'model.safetensors'), 'wb') as f:
+            f.write(struct.pack('<Q', len(h)) + h + data)
+
+
+def ref_blob(mat, out_src=None, in_src=None):
+    """The GGUF form of one matrix, from the format's definition: tile (r, c) of the checkpoint (r < k/16 input rows,
+    c < n/16 output columns, row-major) goes to band c // 8, row r, slot c % 8; blocks of 128 inputs / outputs move
+    with their suh / svh; suh and svh follow the tiles, zeros to 16 K2 + 2 bytes a tile."""
+    k, n, k2, tr, suh, svh = mat
+    t = 16 * k2
+    tile = lambda r, c: tr[(r * (n // 16) + c) * t:(r * (n // 16) + c + 1) * t]
+    ins = in_src or list(range(k // 128))
+    outs = out_src or list(range(n // 128))
+    body = bytearray()
+    for b in outs:
+        for r in range(k // 16):
+            src_r = ins[r // 8] * 8 + r % 8
+            for s in range(8):
+                body += tile(src_r, b * 8 + s)
+    body += b''.join(suh[i * 256:(i + 1) * 256] for i in ins) + b''.join(svh[i * 256:(i + 1) * 256] for i in outs)
+    size = k * n // 256 * (t + 2)
+    return bytes(body) + bytes(size - len(body))
+
+
+class ConverterTest(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        rng = random.Random(1225)
+        self.gguf, self.exl3, self.out = os.path.join(d, 'in.gguf'), os.path.join(d, 'exl3'), os.path.join(d, 'out.gguf')
+        os.mkdir(self.exl3)
+        kvs = [('general.architecture', 8, struct.pack('<Q', 8) + b'qwen4exp'),
+               ('qwen4exp.block_count', *u32(2)), ('qwen4exp.nextn_predict_layers', *u32(1)),
+               ('qwen4exp.expert_count', *u32(N_EXPERT)), ('qwen4exp.ssm.group_count', *u32(N_K)),
+               ('qwen4exp.ssm.time_step_rank', *u32(N_V)), ('qwen4exp.ssm.inner_size', *u32(INNER))]
+        Q8_0 = 8
+        self.tensors = [('token_embd.weight', [EMBD, 1000], Q8_0)]
+        for il in range(2):
+            self.tensors += [(f'blk.{il}.ffn_gate_exps.weight', [EMBD, FF, N_EXPERT], Q8_0),
+                             (f'blk.{il}.ffn_up_exps.weight', [EMBD, FF, N_EXPERT], Q8_0),
+                             (f'blk.{il}.ffn_down_exps.weight', [FF, EMBD, N_EXPERT], Q8_0),
+                             (f'blk.{il}.ffn_gate_shexp.weight', [EMBD, FF], Q8_0)]
+        self.tensors += [('blk.0.attn_qkv_gate.weight', [EMBD, QK + 2 * INNER], Q8_0),
+                         ('blk.0.ssm_out.weight', [INNER, EMBD], Q8_0),
+                         ('blk.1.attn_q.weight', [EMBD, 512], Q8_0), ('output.weight', [EMBD, 1024], Q8_0)]
+        write_gguf(self.gguf, kvs, self.tensors)
+        x = self.x = Exl3Dir(rng)
+        for il, pre in ((0, 'model.language_model.layers.0'), (1, 'mtp.layers.0')):
+            for e in range(N_EXPERT):
+                x.add(f'{pre}.mlp.experts.{e}.gate_proj', EMBD, FF, 4 + 2 * e + il)   # rates of their own
+                x.add(f'{pre}.mlp.experts.{e}.up_proj', EMBD, FF, 8)
+                x.add(f'{pre}.mlp.experts.{e}.down_proj', FF, EMBD, 10)
+            x.add(f'{pre}.mlp.shared_expert.gate_proj', EMBD, FF, 12)
+        x.add('model.language_model.layers.0.linear_attn.in_proj_qkv', EMBD, QK + INNER, 12)
+        x.add('model.language_model.layers.0.linear_attn.in_proj_z', EMBD, INNER, 10)    # mixed parts
+        x.add('model.language_model.layers.0.linear_attn.out_proj', INNER, EMBD, 12)
+        x.add('mtp.layers.0.self_attn.q_proj', EMBD, 512, 8)
+        x.add('lm_head', EMBD, 1024, 16)
+        x.write(self.exl3)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def open(self, path):
+        g = conv.Gguf(path)
+        self.addCleanup(g.f.close)
+        return g
+
+    def run_tool(self, *flags, ok=True):
+        p = subprocess.run([sys.executable, TOOL, '--gguf', self.gguf, '--exl3', self.exl3, '--out', self.out, *flags],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode == 0, ok, p.stdout + p.stderr)
+        return p
+
+    def tensor(self, g, name):
+        i = next(i for i, t in enumerate(g.tensors) if t[0] == name)
+        off, _ = g.tensor_bytes(i)
+        return g.tensors[i], off
+
+    def check_exl3(self, g, name, blobs, k2s):
+        (_, dims, ttype, _), off = self.tensor(g, name)
+        want = b''.join(blobs)
+        self.assertEqual(ttype, conv.TYPE_EXL3_BASE + max(k2s), name)
+        self.assertEqual(g.read(off, len(want)), want, name)
+        rates = g.get('strata.exl3.rates.' + name)   # long uint8 arrays read as None: check the raw bytes
+        raw = next((r for k, _, r, _ in g.kv if k == 'strata.exl3.rates.' + name), None)
+        if len(set(k2s)) > 1:
+            self.assertEqual(raw, struct.pack('<IQ', 0, len(k2s)) + bytes(k2s), name)
+        else:
+            self.assertIsNone(raw, name)
+            self.assertIsNone(rates, name)
+
+    def check_copied(self, g, src, names):
+        for name in names:
+            (_, dims, ttype, _), off = self.tensor(g, name)
+            (_, sdims, sttype, _), soff = self.tensor(src, name)
+            self.assertEqual((dims, ttype), (sdims, sttype), name)
+            self.assertEqual(g.read(off, PLACEHOLDER), src.read(soff, PLACEHOLDER), name)
+
+    def experts(self, g):
+        for il, pre in ((0, 'model.language_model.layers.0'), (1, 'mtp.layers.0')):
+            for which in ('gate', 'up', 'down'):
+                mats = [self.x.mats[f'{pre}.mlp.experts.{e}.{which}_proj'] for e in range(N_EXPERT)]
+                self.check_exl3(g, f'blk.{il}.ffn_{which}_exps.weight', [ref_blob(m) for m in mats], [m[2] for m in mats])
+
+    def test_experts_only(self):
+        self.run_tool()
+        g, src = self.open(self.out), self.open(self.gguf)
+        self.experts(g)
+        self.check_copied(g, src, ['token_embd.weight', 'blk.0.ffn_gate_shexp.weight', 'blk.0.attn_qkv_gate.weight',
+                                   'blk.0.ssm_out.weight', 'blk.1.attn_q.weight', 'output.weight'])
+        self.assertEqual(g.get('strata.exl3.layout'), 'band128')
+        for key, _, raw, _ in src.kv:   # every input KV kept as it was
+            self.assertEqual(next(r for k, _, r, _ in g.kv if k == key), raw, key)
+
+    def test_dense_head(self):
+        self.run_tool('--dense', '--head')
+        g, src = self.open(self.out), self.open(self.gguf)
+        self.experts(g)
+        r = N_V // N_K
+        vsrc = [(h % N_K) * r + h // N_K for h in range(N_V)]   # DV = 128: a head is one block
+        qkv = self.x.mats['model.language_model.layers.0.linear_attn.in_proj_qkv']
+        z = self.x.mats['model.language_model.layers.0.linear_attn.in_proj_z']
+        out = self.x.mats['model.language_model.layers.0.linear_attn.out_proj']
+        v0 = QK // 128
+        self.check_exl3(g, 'blk.0.attn_qkv_gate.weight',
+                        [ref_blob(qkv, out_src=list(range(v0)) + [v0 + j for j in vsrc]), ref_blob(z, out_src=vsrc)],
+                        [12, 10])
+        parts = next(r for k, _, r, _ in g.kv if k == 'strata.exl3.parts.blk.0.attn_qkv_gate.weight')
+        self.assertEqual(parts, struct.pack('<IQ', 4, 2) + struct.pack('<2I', QK + INNER, INNER))
+        self.check_exl3(g, 'blk.0.ssm_out.weight', [ref_blob(out, in_src=vsrc)], [12])
+        self.check_exl3(g, 'blk.0.ffn_gate_shexp.weight',
+                        [ref_blob(self.x.mats['model.language_model.layers.0.mlp.shared_expert.gate_proj'])], [12])
+        self.check_exl3(g, 'output.weight', [ref_blob(self.x.mats['lm_head'])], [16])
+        # the MTP layer's linears stay the GGUF's without --mtp
+        self.check_copied(g, src, ['token_embd.weight', 'blk.1.attn_q.weight', 'blk.1.ffn_gate_shexp.weight'])
+
+    def test_mtp(self):
+        self.run_tool('--mtp')
+        g, src = self.open(self.out), self.open(self.gguf)
+        self.check_exl3(g, 'blk.1.attn_q.weight', [ref_blob(self.x.mats['mtp.layers.0.self_attn.q_proj'])], [8])
+        self.check_exl3(g, 'blk.1.ffn_gate_shexp.weight',
+                        [ref_blob(self.x.mats['mtp.layers.0.mlp.shared_expert.gate_proj'])], [12])
+        self.check_copied(g, src, ['blk.0.attn_qkv_gate.weight', 'blk.0.ssm_out.weight', 'blk.0.ffn_gate_shexp.weight'])
+
+    def donor_dir(self, name, mats):
+        """A second EXL3 directory of the matrices mats: prefix -> (k, n, k2)."""
+        d = Exl3Dir(random.Random(len(name)))
+        for prefix, (k, n, k2) in mats.items():
+            d.add(prefix, k, n, k2)
+        path = os.path.join(self.tmp.name, name)
+        os.mkdir(path)
+        d.write(path)
+        return d, path
+
+    def test_donor(self):
+        # every expert at 4 bits in the donor; promote --exl3's 2.0 and 5.0: layer 0's gate expert 0 (2.0 -> 4.0)
+        # moves, its expert 1 (3.0) is not asked for, down (5.0) has a lower donor rate, the MTP layer stays
+        d, path = self.donor_dir('donor', {f'{pre}.mlp.experts.{e}.{w}_proj': (FF if w == 'down' else EMBD,
+                                                                               EMBD if w == 'down' else FF, 8)
+                                           for pre in ('model.language_model.layers.0', 'mtp.layers.0')
+                                           for e in range(N_EXPERT) for w in ('gate', 'up', 'down')})
+        p = self.run_tool('--donor', path, '--donor-rates', '2.0,5.0')
+        g = self.open(self.out)
+        pre = 'model.language_model.layers.0.mlp.experts'
+        gate = [d.mats[f'{pre}.0.gate_proj'], self.x.mats[f'{pre}.1.gate_proj']]
+        self.check_exl3(g, 'blk.0.ffn_gate_exps.weight', [ref_blob(m) for m in gate], [8, 6])
+        for which in ('up', 'down'):
+            mats = [self.x.mats[f'{pre}.{e}.{which}_proj'] for e in range(N_EXPERT)]
+            self.check_exl3(g, f'blk.0.ffn_{which}_exps.weight', [ref_blob(m) for m in mats], [m[2] for m in mats])
+        mtp = [self.x.mats[f'mtp.layers.0.mlp.experts.{e}.gate_proj'] for e in range(N_EXPERT)]
+        self.check_exl3(g, 'blk.1.ffn_gate_exps.weight', [ref_blob(m) for m in mtp], [m[2] for m in mtp])
+        self.assertIn('1 of 6 main-layer expert matrices promoted', p.stdout)
+        self.assertIn('promoted from donor', g.get('strata.exl3.experts'))
+        self.run_tool('--donor', path, ok=False)   # without --donor-rates
+
+    def test_dense_other_dir(self):
+        # --dense DIR: the linears from DIR, the experts and the head from --exl3
+        mats = {p: m[:3] for p, m in self.x.mats.items() if 'experts' not in p and p.startswith('model.')}
+        d, path = self.donor_dir('dense', mats)
+        self.run_tool('--dense', path, '--head')
+        g = self.open(self.out)
+        self.experts(g)
+        self.check_exl3(g, 'blk.0.ffn_gate_shexp.weight',
+                        [ref_blob(d.mats['model.language_model.layers.0.mlp.shared_expert.gate_proj'])], [12])
+        out = d.mats['model.language_model.layers.0.linear_attn.out_proj']
+        r = N_V // N_K
+        self.check_exl3(g, 'blk.0.ssm_out.weight', [ref_blob(out, in_src=[(h % N_K) * r + h // N_K for h in range(N_V)])],
+                        [12])
+        self.check_exl3(g, 'output.weight', [ref_blob(self.x.mats['lm_head'])], [16])
+
+    def test_mtp_missing(self):
+        del self.x.mats['mtp.layers.0.self_attn.q_proj']
+        self.x.write(self.exl3)
+        p = self.run_tool('--mtp', ok=False)
+        self.assertIn('--mtp', p.stdout + p.stderr)
+        self.assertFalse(os.path.exists(self.out))
+
+
+if __name__ == '__main__':
+    unittest.main()

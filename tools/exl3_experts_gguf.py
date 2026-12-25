@@ -1,0 +1,438 @@
+#!/usr/bin/env python3
+"""Replace a Qwen4 GGUF's routed experts with an EXL3 (exllamav3) quant's.
+
+    python tools/exl3_experts_gguf.py --gguf MODEL-00001-of-0000N.gguf --exl3 EXL3_DIR --out OUT-00001-of-0000N.gguf
+
+Copies the GGUF (its metadata and every other tensor byte for byte) and writes each layer's ffn_gate_exps,
+ffn_up_exps and ffn_down_exps from the EXL3 model's per-expert tensors (model.language_model.layers.L.mlp.experts.E.*,
+the MTP layer's from mtp.layers.0.*).  An EXL3 expert tensor keeps the GGUF's dims [n_in, n_out, n_expert] and takes
+type 200 + K2 (K2 = the rate in half bits: 202..216); one expert's bytes are
+
+    trellis (n_in/16 x n_out/16 tiles of 16 K2 bytes, band-major) | suh (n_in FP16) | svh (n_out FP16) | zeros
+
+padded to 16 K2 + 2 bytes a 256-weight tile, so the GGUF's block arithmetic holds (block: 256 values).  Band-major:
+the n_out/128 bands of 128 outputs one after the other, each its n_in/16 rows of 8 tiles (exllamav3's order inside a
+band), so the kernels read a band - their unit of work - in one piece; the file says so by strata.exl3.layout =
+band128 (strata/kernels/exl3_format.hpp), which the engine asks for.
+
+A quant whose experts of one layer matrix have rates of their own (per-expert allocation) keeps them: the
+tensor's experts back to back at their own sizes, its type the widest rate's, and strata.exl3.rates.<tensor> (uint8
+array) each expert's K2.  A layer matrix of one rate is written as before, without the KV.
+
+--head takes the output matrix from the quant's lm_head; --dense the main layers' attention, gated delta net and
+shared expert linears (a GGUF tensor of several checkpoint matrices, e.g. attn_qkv_gate = in_proj_qkv | in_proj_z,
+has their bytes back to back, their outputs in strata.exl3.parts.<tensor> and, where their rates differ, the rates
+in strata.exl3.rates.<tensor>); --mtp the MTP layer's.  Everything else stays the GGUF's: the token and PLE tables,
+norms, the router, the hyper-connection and beta / alpha projections, and the indexer (index_qk_proj's k part, 128
+outputs, has too few tiles for its suh and svh in this form).  Each of the three takes the --exl3 quant's linears, or
+those of the EXL3 directory given after it (e.g. --dense OTHER_QUANT).
+
+--donor DIR --donor-rates 3.0,3.5 promotes: each main layer expert matrix whose --exl3 rate is one of those takes the
+donor quant's (trellis, suh, svh) where the donor's rate is higher, e.g. a per-expert allocation's low-rate experts
+from a flat 4-bit quant.  The MTP layer's experts stay --exl3's.
+
+The output is the first shard only: the other shards of a split model (Qwen4's per_layer_token_embd) are the
+source's, unchanged - link them beside the output under the output's name pattern.  The EXL3 quant and the GGUF must
+be of the same model.  Only mul1 quants are taken.  Needs no third-party package.  Tests: test_exl3_experts_gguf.py.
+"""
+import argparse
+import json
+import os
+import re
+import struct
+import sys
+
+MUL1 = 0x83DCD12D
+TYPE_EXL3_BASE = 200
+ALIGN_DEFAULT = 32
+
+
+class Gguf:
+    """A GGUF v3 file's header: its KVs as raw bytes (copied verbatim) and its tensor infos."""
+
+    _SCALAR = {0: '<B', 1: '<b', 2: '<H', 3: '<h', 4: '<I', 5: '<i', 6: '<f', 7: '<?', 10: '<Q', 11: '<q', 12: '<d'}
+
+    def __init__(self, path):
+        self.path = path
+        f = self.f = open(path, 'rb')
+        magic, version, n_tensors, n_kv = struct.unpack('<4sIQQ', f.read(24))
+        if magic != b'GGUF' or version != 3:
+            raise SystemExit(f'{path}: not a GGUF v3 file')
+        self.kv = []   # (key, value type, raw value bytes, parsed value or None for long arrays)
+        for _ in range(n_kv):
+            key = self._str()
+            vtype, = struct.unpack('<I', f.read(4))
+            start = f.tell()
+            value = self._val(vtype)
+            end = f.tell()
+            f.seek(start)
+            self.kv.append((key, vtype, f.read(end - start), value))
+        self.tensors = []   # (name, dims, type, offset in the data section)
+        for _ in range(n_tensors):
+            name = self._str()
+            nd, = struct.unpack('<I', f.read(4))
+            dims = list(struct.unpack('<%dQ' % nd, f.read(8 * nd)))
+            ttype, off = struct.unpack('<IQ', f.read(12))
+            self.tensors.append((name, dims, ttype, off))
+        self.align = self.get('general.alignment', ALIGN_DEFAULT)
+        self.data_start = (f.tell() + self.align - 1) // self.align * self.align
+        f.seek(0, 2)
+        self.size = f.tell()
+
+    def _str(self):
+        n, = struct.unpack('<Q', self.f.read(8))
+        return self.f.read(n).decode('utf-8')
+
+    def _val(self, vtype):
+        f = self.f
+        if vtype == 8:
+            return self._str()
+        if vtype == 9:
+            etype, n = struct.unpack('<IQ', f.read(12))
+            if etype in self._SCALAR:
+                f.seek(struct.calcsize(self._SCALAR[etype]) * n, 1)
+                return None
+            return [self._val(etype) for _ in range(n)]
+        fmt = self._SCALAR[vtype]
+        return struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
+
+    def get(self, key, default=None):
+        for k, _, _, v in self.kv:
+            if k == key:
+                return v
+        return default
+
+    def read(self, offset, n):
+        """n bytes at offset into the data section."""
+        self.f.seek(self.data_start + offset)
+        return self.f.read(n)
+
+    def tensor_bytes(self, i):
+        """A tensor's offset and bytes: to the next tensor's offset (or the file's end), its alignment padding included."""
+        offs = sorted(t[3] for t in self.tensors)
+        off = self.tensors[i][3]
+        nxt = next((o for o in offs if o > off), self.size - self.data_start)
+        return off, nxt - off
+
+
+class SafeTensors:
+    """The tensors of a directory of .safetensors files, read by name."""
+
+    def __init__(self, directory):
+        self.where = {}
+        for fn in sorted(os.listdir(directory)):
+            if not fn.endswith('.safetensors'):
+                continue
+            path = os.path.join(directory, fn)
+            with open(path, 'rb') as f:
+                n, = struct.unpack('<Q', f.read(8))
+                header = json.loads(f.read(n))
+            for name, info in header.items():
+                if name != '__metadata__':
+                    self.where[name] = (path, 8 + n, info)
+        self.files = {}
+
+    def info(self, name):
+        if name not in self.where:
+            raise SystemExit(f'the EXL3 model has no tensor {name}')
+        return self.where[name][2]
+
+    def read(self, name):
+        path, base, info = self.where[name]
+        if path not in self.files:
+            self.files[path] = open(path, 'rb')
+        f = self.files[path]
+        a, b = info['data_offsets']
+        f.seek(base + a)
+        return f.read(b - a)
+
+
+EXPERT = re.compile(r'^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$')
+# --dense: a main layer's linears from the EXL3 quant, the GGUF tensor's rows the EXL3 parts' stacked (one rate)
+DENSE = re.compile(r'^blk\.(\d+)\.(attn_qkv_gate|attn_qkv|attn_gate|ssm_out|attn_q|attn_k|attn_v|attn_output|ffn_gate_shexp|ffn_up_shexp|'
+                   r'ffn_down_shexp)\.weight$')
+DENSE_PARTS = {
+    'attn_qkv_gate': ['linear_attn.in_proj_qkv', 'linear_attn.in_proj_z'],
+    'attn_qkv': ['linear_attn.in_proj_qkv'], 'attn_gate': ['linear_attn.in_proj_z'],   # GGUFs that keep them apart
+    'ssm_out': ['linear_attn.out_proj'],
+    'attn_q': ['self_attn.q_proj'], 'attn_k': ['self_attn.k_proj'], 'attn_v': ['self_attn.v_proj'],
+    'attn_output': ['self_attn.o_proj'],
+    'ffn_gate_shexp': ['mlp.shared_expert.gate_proj'], 'ffn_up_shexp': ['mlp.shared_expert.up_proj'],
+    'ffn_down_shexp': ['mlp.shared_expert.down_proj'],
+}
+
+
+def exl3_prefix(layer, n_main):
+    return f'mtp.layers.{layer - n_main}' if layer >= n_main else f'model.language_model.layers.{layer}'
+
+
+def to_bands(tr, k, n, k2):
+    """exllamav3's row-major tiles (k/16 rows of n/16 tiles of 16 K2 bytes) -> band-major (n/128 bands, each k/16
+    rows of 8 tiles)."""
+    t = 16 * k2
+    row, piece = n // 16 * t, 8 * t
+    mv = memoryview(tr)
+    return b''.join(mv[r * row + b * piece:r * row + (b + 1) * piece] for b in range(n // 128) for r in range(k // 16))
+
+
+def reorder(buf, size, src):
+    """buf's pieces of `size` bytes in the order src (new piece i = old piece src[i])."""
+    mv = memoryview(buf)
+    return b''.join(mv[j * size:(j + 1) * size] for j in src)
+
+
+def v_heads(g, arch):
+    """llama.cpp's order of a gated delta net's value heads -> the checkpoint's, by 128-wide blocks: the GGUF keeps
+    them tiled over the key heads (head h is the checkpoint's (h % n_k) r + h // n_k, r = n_v / n_k), the checkpoint
+    grouped.  A head of whole 128-blocks moves with its rotation blocks: the same matrix, exactly."""
+    n_k, n_v, inner = (g.get(f'{arch}.ssm.{x}') for x in ('group_count', 'time_step_rank', 'inner_size'))
+    dv = inner // n_v
+    if dv % 128:
+        raise SystemExit(f'value heads of {dv} are not whole 128-blocks: the order cannot be put right exactly')
+    per, r = dv // 128, n_v // n_k
+    return inner, [((h % n_k) * r + h // n_k) * per + i for h in range(n_v) for i in range(per)]
+
+
+def dense_blob(st, prefix, k, n, out_src=None, in_src=None):
+    """One dense EXL3 matrix in the GGUF form, its outputs' 128-blocks in the order out_src (new block i = the
+    checkpoint's out_src[i]) and its inputs' in in_src; and its rate."""
+    tr = st.info(prefix + '.trellis')
+    if tr['dtype'] != 'I16' or tr['shape'][:2] != [k // 16, n // 16]:
+        raise SystemExit(f'{prefix}.trellis is {tr["dtype"]} {tr["shape"]}, expected [{k // 16}, {n // 16}, 8 K2]')
+    k2 = tr['shape'][2] // 8
+    mul1 = st.where.get(prefix + '.mul1')
+    if mul1 is None or struct.unpack('<I', st.read(prefix + '.mul1'))[0] != MUL1:
+        raise SystemExit(f'{prefix}: not a mul1 quant; only mul1 is taken')
+    t = 16 * k2
+    rows, suh, svh = st.read(prefix + '.trellis'), st.read(prefix + '.suh'), st.read(prefix + '.svh')
+    if in_src is not None:   # 8 tile rows (128 inputs) a block, and suh with them
+        rows, suh = reorder(rows, 8 * (n // 16) * t, in_src), reorder(suh, 256, in_src)
+    bands = to_bands(rows, k, n, k2)
+    if out_src is not None:   # a band (128 outputs) a block, and svh with them
+        bands, svh = reorder(bands, (k // 16) * 8 * t, out_src), reorder(svh, 256, out_src)
+    body = bands + suh + svh
+    size = (k * n // 256) * (16 * k2 + 2)
+    if len(body) > size:
+        raise SystemExit(f'{prefix}: suh and svh do not fit the tiles\' padding ({k} x {n})')
+    return body + bytes(size - len(body)), k2
+
+
+def expert_blob(st, prefix, k, n):
+    """One expert matrix as the GGUF tensor's per-expert bytes, and its rate in half bits."""
+    tr = st.info(prefix + '.trellis')
+    if tr['dtype'] != 'I16' or tr['shape'][:2] != [k // 16, n // 16] or tr['shape'][2] % 8:
+        raise SystemExit(f'{prefix}.trellis is {tr["dtype"]} {tr["shape"]}, expected I16 [{k // 16}, {n // 16}, 8 K2]')
+    k2 = tr['shape'][2] // 8
+    if not 2 <= k2 <= 16:   # (1 .. 8 bits in half bits, every one: exl3_format.hpp rate_ok)
+        raise SystemExit(f'{prefix}: rate {k2 / 2} bits is not one the kernels take')
+    for part, size in (('suh', k), ('svh', n)):
+        info = st.info(f'{prefix}.{part}')
+        if info['dtype'] != 'F16' or info['shape'] != [size]:
+            raise SystemExit(f'{prefix}.{part} is {info["dtype"]} {info["shape"]}, expected F16 [{size}]')
+    mul1 = st.where.get(prefix + '.mul1')
+    if mul1 is None or struct.unpack('<I', st.read(prefix + '.mul1'))[0] != MUL1:
+        raise SystemExit(f'{prefix}: not a mul1 quant (codebook multiplier {MUL1:#x}); only mul1 is taken')
+    tiles = k * n // 256
+    body = to_bands(st.read(prefix + '.trellis'), k, n, k2) + st.read(prefix + '.suh') + st.read(prefix + '.svh')
+    size = tiles * (16 * k2 + 2)
+    if len(body) > size:
+        raise SystemExit(f'{prefix}: suh and svh do not fit the tiles\' padding ({k} x {n})')
+    return body + bytes(size - len(body)), k2
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    ap.add_argument('--gguf', required=True, help='the GGUF (its first shard, for a split model)')
+    ap.add_argument('--exl3', required=True,
+                    help='the EXL3 model\'s directory (its .safetensors): the routed experts, and the parts below given no '
+                         'directory of their own')
+    ap.add_argument('--out', required=True, help='the output GGUF')
+    ap.add_argument('--donor', metavar='DIR',
+                    help='an EXL3 quant of the same model whose main layers\' expert matrices replace --exl3\'s where '
+                         '--exl3\'s rate is one of --donor-rates and the donor\'s is higher (the MTP layer\'s stay)')
+    ap.add_argument('--donor-rates', metavar='BITS', help='the --exl3 rates to promote, a comma list (e.g. 3.0,3.5)')
+    ap.add_argument('--head', nargs='?', const='', metavar='DIR',
+                    help='also the output matrix (lm_head) from EXL3 (DIR\'s, else --exl3\'s)')
+    ap.add_argument('--dense', nargs='?', const='', metavar='DIR',
+                    help='also the main layers\' attention, gated delta net and shared expert linears from EXL3 (DIR\'s, '
+                         'else --exl3\'s)')
+    ap.add_argument('--mtp', nargs='?', const='', metavar='DIR',
+                    help='also the MTP layer\'s attention and shared expert linears from EXL3 (DIR\'s, else --exl3\'s; '
+                         'a low-rate MTP layer can draft slower than a GGUF one)')
+    a = ap.parse_args()
+    if (a.donor is None) != (a.donor_rates is None):
+        raise SystemExit('--donor and --donor-rates go together')
+    promote = set()   # K2s of --exl3's expert matrices to take from the donor
+    for r in (a.donor_rates or '').split(','):
+        if r and (float(r) * 2 != int(float(r) * 2) or not 1 <= float(r) <= 8):
+            raise SystemExit(f'--donor-rates: {r} is not a rate in half bits from 1 to 8')
+        if r:
+            promote.add(int(float(r) * 2))
+
+    g = Gguf(a.gguf)
+    arch = g.get('general.architecture')
+    if arch != 'qwen4exp':
+        raise SystemExit(f'{a.gguf}: architecture {arch}, this tool takes qwen4exp')
+    n_layer = g.get(f'{arch}.block_count')
+    n_main = n_layer - (g.get(f'{arch}.nextn_predict_layers') or 0)
+    n_expert = g.get(f'{arch}.expert_count')
+    dirs = {}   # the EXL3 sources, read once a directory
+
+    def source(d):
+        """The EXL3 model of the directory d ('' or None: --exl3's)."""
+        d = os.path.realpath(d or a.exl3)
+        if d not in dirs:
+            dirs[d] = SafeTensors(d)
+        return dirs[d]
+
+    st = source(None)
+    donor = source(a.donor) if a.donor else None
+
+    # the output's tensor infos and where each one's bytes come from
+    plan = []   # (name, dims, type, size, source: ('copy', off) | ('exl3', layer, which, k, n, srcs) | ('dense', ...))
+    parts = {}  # a dense tensor of more than one EXL3 matrix: their outputs (strata.exl3.parts.<name>)
+    rates = {}  # an expert tensor whose experts' rates differ: each one's K2 (strata.exl3.rates.<name>)
+    promoted = [0, 0, 0, 0]   # donor expert matrices, all of them; K2 sums before and after
+    for i, (name, dims, ttype, _) in enumerate(g.tensors):
+        m = EXPERT.match(name)
+        d = DENSE.match(name)
+        if d and (a.dense if int(d.group(1)) < n_main else a.mtp) is not None:
+            layer, which = int(d.group(1)), d.group(2)
+            sd = source(a.dense if layer < n_main else a.mtp)
+            pre = [f'{exl3_prefix(layer, n_main)}.{p}' for p in DENSE_PARTS[which]]
+            if layer >= n_main and not all(p + '.trellis' in sd.where for p in pre):
+                raise SystemExit(f'--mtp: the EXL3 model has no {", ".join(pre)} (a quant without its MTP layer\'s linears)')
+            k, n = dims
+            k2s = [sd.info(p + '.trellis')['shape'][2] // 8 for p in pre]
+            ns = [sd.info(p + '.trellis')['shape'][1] * 16 for p in pre]
+            if sum(ns) != n or any(sd.info(p + '.trellis')['shape'][0] * 16 != k for p in pre):
+                raise SystemExit(f'{name} {dims}: EXL3 parts {DENSE_PARTS[which]} of {ns} outputs at rates {k2s}')
+            # parts of their own rates (e.g. qkv and z): back to back at their sizes, the rates in a KV
+            size = sum((k * pn // 256) * (16 * pk + 2) for pn, pk in zip(ns, k2s))
+            plan.append((name, dims, TYPE_EXL3_BASE + max(k2s), size, ('dense', layer, which, k, ns, sd)))
+            if len(ns) > 1:
+                parts[name] = ns
+            if len(set(k2s)) > 1:
+                rates[name] = k2s
+            continue
+        if a.head is not None and name == 'output.weight':   # --head: the output matrix from the quant's lm_head
+            k, n = dims
+            sh = source(a.head)
+            tr = sh.info('lm_head.trellis')['shape']
+            if tr[0] * 16 != k or tr[1] * 16 != n:
+                raise SystemExit(f'{name} {dims}: lm_head.trellis is {tr}')
+            k2 = tr[2] // 8
+            plan.append((name, dims, TYPE_EXL3_BASE + k2, (k * n // 256) * (16 * k2 + 2), ('head', k, n, sh)))
+            continue
+        if m:
+            layer, which = int(m.group(1)), m.group(2)
+            k, n, ne = dims
+            if ne != n_expert:
+                raise SystemExit(f'{name} is {dims}, expected {n_expert} experts')
+            rate = lambda s, e: s.info(f'{exl3_prefix(layer, n_main)}.mlp.experts.{e}.{which}_proj.trellis')['shape'][2] // 8
+            srcs, k2s = [], []
+            for e in range(n_expert):
+                k2 = rate(st, e)
+                if donor and layer < n_main:   # promotion: the donor's matrix where it is of a higher rate
+                    promoted[1] += 1
+                    promoted[2] += k2
+                    if k2 in promote and rate(donor, e) > k2:
+                        k2 = rate(donor, e)
+                        promoted[0] += 1
+                    promoted[3] += k2
+                srcs.append(donor if k2 != rate(st, e) else st)
+                k2s.append(k2)
+            size = sum((k * n // 256) * (16 * k2 + 2) for k2 in k2s)
+            if len(set(k2s)) > 1:   # experts of their own rates: back to back at their sizes, the rates in a KV
+                rates[name] = k2s
+            plan.append((name, dims, TYPE_EXL3_BASE + max(k2s), size, ('exl3', layer, which, k, n, srcs)))
+        else:
+            off, size = g.tensor_bytes(i)
+            plan.append((name, dims, ttype, size, ('copy', off)))
+    n_exl3 = sum(1 for p in plan if p[4][0] == 'exl3')
+    n_dense = sum(1 for p in plan if p[4][0] in ('dense', 'head'))
+    if a.head is not None and not any(p[4][0] == 'head' for p in plan):
+        raise SystemExit(f'{a.gguf}: no output.weight (an output tied to the token table is not taken)')
+    if n_exl3 != 3 * n_layer:
+        raise SystemExit(f'found {n_exl3} expert tensors, expected {3 * n_layer} (gate, up, down of {n_layer} layers)')
+
+    align = g.align
+    kv = [e for e in g.kv if e[0] not in ('strata.exl3.experts', 'strata.exl3.layout') and
+          not e[0].startswith(('strata.exl3.parts.', 'strata.exl3.rates.'))]
+    for name, ns in parts.items():   # GGUF array (9) of uint32 (4)
+        kv.append(('strata.exl3.parts.' + name, 9, struct.pack('<IQ', 4, len(ns)) + struct.pack(f'<{len(ns)}I', *ns), ns))
+    for name, k2s in rates.items():   # GGUF array (9) of uint8 (0): K2 per expert (a dense tensor's: per part), the type the widest
+        kv.append(('strata.exl3.rates.' + name, 9, struct.pack('<IQ', 0, len(k2s)) + bytes(k2s), k2s))
+    if n_dense:
+        inner, vsrc = v_heads(g, arch)
+    note = 'routed experts from EXL3 ' + os.path.basename(os.path.normpath(a.exl3))
+    if donor:
+        note += f', its {a.donor_rates} promoted from ' + os.path.basename(os.path.normpath(a.donor))
+        n, total, before, after = promoted
+        print(f'{n} of {total} main-layer expert matrices promoted from {a.donor}: '
+              f'average {before / total / 2:.3f} -> {after / total / 2:.3f} bits', flush=True)
+    tmp = a.out + '.part'
+    with open(tmp, 'wb') as o:
+        o.write(struct.pack('<4sIQQ', b'GGUF', 3, len(plan), len(kv) + 2))
+        for key, vtype, raw, _ in kv:
+            kb = key.encode()
+            o.write(struct.pack('<Q', len(kb)) + kb + struct.pack('<I', vtype) + raw)
+        kb, nb = b'strata.exl3.experts', note.encode()
+        o.write(struct.pack('<Q', len(kb)) + kb + struct.pack('<IQ', 8, len(nb)) + nb)
+        kb, nb = b'strata.exl3.layout', b'band128'
+        o.write(struct.pack('<Q', len(kb)) + kb + struct.pack('<IQ', 8, len(nb)) + nb)
+        off = 0
+        offsets = []
+        for name, dims, ttype, size, _ in plan:
+            nb = name.encode()
+            o.write(struct.pack('<Q', len(nb)) + nb + struct.pack('<I', len(dims)) +
+                    struct.pack('<%dQ' % len(dims), *dims) + struct.pack('<IQ', ttype, off))
+            offsets.append(off)
+            off = (off + size + align - 1) // align * align
+        o.write(bytes((-o.tell()) % align))
+        out_data = o.tell()
+        for (name, dims, ttype, size, src), toff in zip(plan, offsets):
+            assert o.tell() == out_data + toff
+            if src[0] == 'copy':
+                g.f.seek(g.data_start + src[1])
+                left = size
+                while left:
+                    chunk = g.f.read(min(left, 64 << 20))
+                    o.write(chunk)
+                    left -= len(chunk)
+            elif src[0] == 'head':
+                blob, _ = dense_blob(src[3], 'lm_head', src[1], src[2])
+                o.write(blob)
+                print(f'{name}: EXL3 {(ttype - TYPE_EXL3_BASE) / 2} bits, {size / 2**20:.1f} MiB', flush=True)
+            elif src[0] == 'dense':
+                _, layer, which, k, ns, sd = src
+                pre = [f'{exl3_prefix(layer, n_main)}.{p}' for p in DENSE_PARTS[which]]
+                for p, n in zip(pre, ns):
+                    out_src = in_src = None
+                    if p.endswith('in_proj_qkv'):   # q and k as they are, then the value heads
+                        v0 = (n - inner) // 128
+                        out_src = list(range(v0)) + [v0 + j for j in vsrc]
+                    elif p.endswith('in_proj_z'):
+                        out_src = vsrc
+                    elif p.endswith('linear_attn.out_proj'):
+                        in_src = vsrc
+                    blob, _ = dense_blob(sd, p, k, n, out_src, in_src)
+                    o.write(blob)
+                mix = f' (parts {[r / 2 for r in rates[name]]})' if name in rates else ''
+                print(f'{name}: EXL3 {(ttype - TYPE_EXL3_BASE) / 2} bits{mix}, {size / 2**20:.1f} MiB', flush=True)
+            else:
+                _, layer, which, k, n, srcs = src
+                for e in range(n_expert):
+                    blob, k2 = expert_blob(srcs[e], f'{exl3_prefix(layer, n_main)}.mlp.experts.{e}.{which}_proj', k, n)
+                    if k2 != (rates[name][e] if name in rates else ttype - TYPE_EXL3_BASE):
+                        raise SystemExit(f'layer {layer} {which}: expert {e} at {k2 / 2} bits, not the planned rate')
+                    o.write(blob)
+                mix = f' (experts {min(rates[name]) / 2}..{max(rates[name]) / 2})' if name in rates else ''
+                print(f'{name}: EXL3 {(ttype - TYPE_EXL3_BASE) / 2} bits{mix}, {size / 2**20:.1f} MiB', flush=True)
+            o.write(bytes((-size) % align))   # copied tensors' sizes are whole alignments already
+    os.replace(tmp, a.out)
+    print(f'wrote {a.out}: {len(plan)} tensors, {n_exl3} of them EXL3 experts, {n_dense} EXL3 dense')
+
+
+if __name__ == '__main__':
+    sys.exit(main())
