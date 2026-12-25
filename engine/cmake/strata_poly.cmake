@@ -329,6 +329,9 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND STRATA_ENABLE_CUDA)
   endif()
 endif()
 
+include(${CMAKE_CURRENT_SOURCE_DIR}/src/poly/exl3/exl3.cmake)   # EXL3 matrices (fork)
+strata_poly_exl3_kernels()
+
 # ---- strata-poly: GLM 5.3 Flash (llama.cpp's glm5-next), read from its GGUF ----
 #
 # A second engine beside `strata`.  It shares the quantized matvec kernels, the grouped prompt kernel, the quant
