@@ -15,6 +15,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace strata::poly {
 namespace {
@@ -1449,6 +1450,37 @@ uint64_t* ensure_part_scratch(int dev, size_t want_bytes, size_t& got_bytes) {
     return ps.ptr;
 }
 
+// Recorded decode (`at`) keeps its own candidate scratch: a graph holds the pointer, so it is never freed (a larger
+// room adds a new one), and it may be grown while the stream records (relaxed capture mode around the malloc).
+struct DecScratch {
+    std::mutex mu;
+    std::vector<void*> all;
+    uint64_t* ptr = nullptr;
+    size_t bytes = 0;
+};
+DecScratch g_dec_scratch[64];
+
+uint64_t* ensure_dec_scratch(int dev, size_t want_bytes, size_t& got_bytes) {
+    DecScratch& ds = g_dec_scratch[dev];
+    std::lock_guard<std::mutex> lk(ds.mu);
+    if (ds.bytes < want_bytes) {
+        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+        cudaThreadExchangeStreamCaptureMode(&mode);
+        void* next = nullptr;
+        const bool ok = cudaMalloc(&next, want_bytes) == cudaSuccess;
+        cudaThreadExchangeStreamCaptureMode(&mode);
+        if (!ok) {
+            cudaGetLastError();
+        } else {
+            ds.all.push_back(next);
+            ds.ptr = static_cast<uint64_t*>(next);
+            ds.bytes = want_bytes;
+        }
+    }
+    got_bytes = ds.bytes;
+    return ds.ptr;
+}
+
 bool launch_cluster_topk(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                          int top_blocks, int idx_block, int64_t pos, int rows, const long long* at,
                          int dev, int major, cudaStream_t st) {
@@ -1594,6 +1626,51 @@ bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, in
     return true;
 }
 
+// Partitioned top-k: each 4096-block part keeps its top_blocks, merges fan in by 16 to one list. With `at` (a
+// recorded decode) the grid is sized from score_stride and parts past the live position return at once.
+bool launch_part_topk(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                      int top_blocks, int idx_block, int64_t pos, int rows, const long long* at, int64_t nv_max,
+                      int dev, cudaStream_t st) {
+    const int parts = (int) std::max<int64_t>(1, (nv_max + PART - 1) / PART);
+    uint64_t* cand = nullptr;
+    int sub = rows;
+    if (parts > 1) {
+        const size_t per_q = (size_t) parts * KMAX * sizeof(uint64_t);
+        size_t got = 0;
+        cand = at ? ensure_dec_scratch(dev, (size_t) std::max(rows, CL_MAXQ) * per_q, got)
+                  : ensure_part_scratch(dev, (size_t) rows * per_q, got);
+        if (!cand || got < per_q) return false;
+        sub = (int) std::min<size_t>((size_t) rows, got / per_q);
+        sub = std::max(1, std::min(sub, 0x7fffffff / parts));
+        if (at && sub < rows) return false;
+    }
+    for (int q0 = 0; q0 < rows; q0 += sub) {
+        const int n = std::min(sub, rows - q0);
+        const float* sc0 = score + (size_t) q0 * score_stride;
+        int32_t* ids0 = sel_ids + (size_t) q0 * sel_cap;
+        int32_t* cnt0 = sel_count + q0;
+        q4_topk_part_kernel<<<(unsigned) (n * parts), PT, 0, st>>>(
+            sc0, score_stride, ids0, sel_cap, cnt0, top_blocks, idx_block, (long long) (pos + q0), at, parts, cand);
+        if (parts == 1) continue;
+        int stride = 1;
+        for (; parts > stride * FAN; stride *= FAN) {
+            const int groups = (parts + stride * FAN - 1) / (stride * FAN);
+            q4_topk_part_merge_kernel<kItemsFan, false><<<(unsigned) (n * groups), PT, 0, st>>>(
+                nullptr, sel_cap, nullptr, top_blocks, idx_block, (long long) (pos + q0), at, parts, stride, groups,
+                cand);
+        }
+        if ((parts + stride - 1) / stride <= 7) {
+            q4_topk_part_merge_kernel<kItemsFew, true><<<(unsigned) n, PT, 0, st>>>(
+                ids0, sel_cap, cnt0, top_blocks, idx_block, (long long) (pos + q0), at, parts, stride, 1, cand);
+        } else {
+            q4_topk_part_merge_kernel<kItemsFan, true><<<(unsigned) n, PT, 0, st>>>(
+                ids0, sel_cap, cnt0, top_blocks, idx_block, (long long) (pos + q0), at, parts, stride, 1, cand);
+        }
+    }
+    checked_launch("q4_qsa_topk_v2_part");
+    return true;
+}
+
 bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                     int top_blocks, int idx_block, int64_t pos, int rows, void* stream, const long long* at) {
     const int mode = select_v2_mode();
@@ -1604,48 +1681,9 @@ bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int 
     const cudaStream_t st = cs(stream);
 
     // Prompt batches (rows > 16, eager, SM80+, top_blocks <= KMAX): partitioned 4096-block radix select.
-    if (rows > 16 && at == nullptr && major >= 8 && top_blocks <= KMAX) {
-        const int64_t nv_max = (pos + rows) / idx_block;
-        const int parts = (int) std::max<int64_t>(1, (nv_max + PART - 1) / PART);
-        uint64_t* cand = nullptr;
-        int sub = rows;
-        if (parts > 1) {
-            const size_t per_q = (size_t) parts * KMAX * sizeof(uint64_t);
-            size_t got = 0;
-            cand = ensure_part_scratch(dev, (size_t) rows * per_q, got);
-            if (!cand || got < per_q) return false;
-            sub = (int) std::min<size_t>((size_t) rows, got / per_q);
-            sub = std::max(1, std::min(sub, 0x7fffffff / parts));
-        }
-        for (int q0 = 0; q0 < rows; q0 += sub) {
-            const int n = std::min(sub, rows - q0);
-            const float* sc0 = score + (size_t) q0 * score_stride;
-            int32_t* ids0 = sel_ids + (size_t) q0 * sel_cap;
-            int32_t* cnt0 = sel_count + q0;
-            q4_topk_part_kernel<<<(unsigned) (n * parts), PT, 0, st>>>(
-                sc0, score_stride, ids0, sel_cap, cnt0, top_blocks, idx_block, (long long) (pos + q0), nullptr,
-                parts, cand);
-            if (parts == 1) continue;
-            int stride = 1;
-            for (; parts > stride * FAN; stride *= FAN) {
-                const int groups = (parts + stride * FAN - 1) / (stride * FAN);
-                q4_topk_part_merge_kernel<kItemsFan, false><<<(unsigned) (n * groups), PT, 0, st>>>(
-                    nullptr, sel_cap, nullptr, top_blocks, idx_block, (long long) (pos + q0), nullptr,
-                    parts, stride, groups, cand);
-            }
-            if ((parts + stride - 1) / stride <= 7) {
-                q4_topk_part_merge_kernel<kItemsFew, true><<<(unsigned) n, PT, 0, st>>>(
-                    ids0, sel_cap, cnt0, top_blocks, idx_block, (long long) (pos + q0), nullptr,
-                    parts, stride, 1, cand);
-            } else {
-                q4_topk_part_merge_kernel<kItemsFan, true><<<(unsigned) n, PT, 0, st>>>(
-                    ids0, sel_cap, cnt0, top_blocks, idx_block, (long long) (pos + q0), nullptr,
-                    parts, stride, 1, cand);
-            }
-        }
-        checked_launch("q4_qsa_topk_v2_part");
-        return true;
-    }
+    if (rows > 16 && at == nullptr && major >= 8 && top_blocks <= KMAX)
+        return launch_part_topk(score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, pos, rows,
+                                nullptr, (pos + rows) / idx_block, dev, st);
 
     // Decode / small batch (rows <= CL_MAXQ): try sm_90+ 8-CTA cluster kernel unless mode == 3 forces reg/wide.
     if (rows <= CL_MAXQ && mode != 3 &&
@@ -1654,8 +1692,14 @@ bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int 
         return true;
     }
 
-    // sm_89 / fallback: 1024-thread per-warp histogram register (<= 33,792 blocks) or wide kernel.
+    // sm_89 / fallback: past one 4096-block part, the partitioned select (one CTA per part, then a merge) when
+    // top_blocks fits; else the 1024-thread per-warp histogram register (<= 33,792 blocks) or wide kernel.
     const int64_t bound_blocks = at ? (int64_t) score_stride : ((pos + rows) / idx_block);
+    if (mode != 3 && major >= 8 && top_blocks <= KMAX && bound_blocks > PART &&
+        launch_part_topk(score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, pos, rows, at,
+                         bound_blocks, dev, st)) {
+        return true;
+    }
     if (bound_blocks <= (int64_t) TK_T * TK_PER) {
         launch_pdl(block_topk_reg_kernel<TK_PER>, dim3((unsigned) rows), dim3(TK_T), 0, st,
                    score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, (long long) pos, at);

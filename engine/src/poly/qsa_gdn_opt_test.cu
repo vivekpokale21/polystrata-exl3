@@ -861,9 +861,12 @@ void test_qsa_select_v2(std::mt19937& rng, cudaStream_t st) {
             {"multi_part2_prompt", 20000, 32, 5100, 0, false},     // parts=2 merge
             {"multi_part2_ties", 20000, 32, 5100, 1, false},       // parts=2 heavy ties!
             {"multi_part3_prompt", 40000, 65, 10100, 0, false},    // parts=3 merge, non-pow2 rows
-            {"multi_part3_dec", 40000, 16, 10100, 1, false},       // 16-row cluster / reg decode
-            {"wide_35k_dec", 140000, 2, 35100, 0, false},          // nv=35000 > 33,792 -> wide path!
-            {"wide_35k_ties", 140000, 1, 35100, 1, true},          // wide path + ties + device `at`!
+            {"multi_part3_dec", 40000, 16, 10100, 1, false},       // 16-row cluster / partitioned (reg in mode 3)
+            {"wide_35k_dec", 140000, 2, 35100, 0, false},          // nv=35000 > 33,792 -> wide in mode 3!
+            {"wide_35k_ties", 140000, 1, 35100, 1, true},          // wide (mode 3) + ties + device `at`!
+            {"dec_at_room_128k", 131000, 1, 65536, 0, true},       // recorded decode, 256K room: 16 parts, 8 live
+            {"dec_at_room_ties_8", 70000, 8, 65536, 1, true},      // recorded 8-row verify + ties across parts
+            {"dec_at_room_short", 9000, 1, 65536, 2, true},        // one live part in a 16-part grid + NaN/-INF
         };
 
         long long* d_at = d_alloc<long long>(2);
@@ -944,11 +947,54 @@ void test_qsa_select_v2(std::mt19937& rng, cudaStream_t st) {
             cudaFree(d_ids_v2);
             cudaFree(d_cnt_v2);
         }
+
+        // Recorded decode whose first use of a 512K room (32 parts, two merge levels) grows the candidate scratch
+        // while the stream records; the replay must match the stock top-k.
+        {
+            constexpr int stride = 131072, rows = 1;
+            const int64_t pos = 131000;
+            const int nv = (int) ((pos + 1) / idx_block);
+            std::vector<float> h_sc((size_t) stride, -std::numeric_limits<float>::infinity());
+            for (int b = 0; b < nv; ++b) h_sc[b] = randn(rng, 2.0f);
+            float* d_sc = d_upload(h_sc);
+            int32_t* d_ids_ref = d_alloc<int32_t>(sel_cap);
+            int32_t* d_cnt_ref = d_alloc<int32_t>(1);
+            int32_t* d_ids_g = d_alloc<int32_t>(sel_cap);
+            int32_t* d_cnt_g = d_alloc<int32_t>(1);
+            const long long at_v[2] = {(long long) pos, 0};
+            ck(cudaMemcpyAsync(d_at, at_v, sizeof(at_v), cudaMemcpyHostToDevice, st), "at cap");
+            q4_qsa_select_v2_override(0);
+            q4_qsa_topk(d_sc, stride, d_ids_ref, sel_cap, d_cnt_ref, top_blocks, idx_block, pos, rows, st, d_at);
+            q4_qsa_select_v2_override(1);
+            ck(cudaMemsetAsync(d_ids_g, 0xff, sel_cap * 4, st), "z id g");
+            ck(cudaStreamSynchronize(st), "sync cap");
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "begin cap");
+            q4_qsa_topk(d_sc, stride, d_ids_g, sel_cap, d_cnt_g, top_blocks, idx_block, pos, rows, st, d_at);
+            ck(cudaStreamEndCapture(st, &g), "end cap");
+            ck(cudaGraphInstantiate(&ge, g, 0), "inst cap");
+            ck(cudaGraphLaunch(ge, st), "replay");
+            ck(cudaStreamSynchronize(st), "sync replay");
+            const auto ref = d_download(d_ids_ref, sel_cap), got = d_download(d_ids_g, sel_cap);
+            const auto cref = d_download(d_cnt_ref, 1), cgot = d_download(d_cnt_g, 1);
+            if (cgot[0] != cref[0] || !std::equal(ref.begin(), ref.begin() + cref[0], got.begin())) {
+                std::fprintf(stderr, "FAIL topk_v2 recorded 512K room: cnt got=%d ref=%d\n", cgot[0], cref[0]);
+                std::exit(1);
+            }
+            cudaGraphExecDestroy(ge);
+            cudaGraphDestroy(g);
+            cudaFree(d_sc);
+            cudaFree(d_ids_ref);
+            cudaFree(d_cnt_ref);
+            cudaFree(d_ids_g);
+            cudaFree(d_cnt_g);
+        }
         cudaFree(d_at);
     }
 
     q4_qsa_select_v2_override(-1);
-    std::printf("[PASS] test_qsa_select_v2 (rg bitwise + BF16/3xTF32 TC scores + partitioned/cluster/reg/wide top-k bitwise + ties + NaN)\n");
+    std::printf("[PASS] test_qsa_select_v2 (rg bitwise + BF16/3xTF32 TC scores + partitioned/cluster/reg/wide top-k bitwise + ties + NaN + recorded decode)\n");
 }
 
 // ============================================================================
