@@ -409,5 +409,31 @@ class ConverterTest(unittest.TestCase):
         self.run_tool('--reuse', self.tmp.name, ok=False)   # --reuse without --split
 
 
+    def test_promote_rules(self):
+        # two donors, both covering layer 0's gate experts (2.0 and 3.0 bits): the higher rate wins, in either order; a rule
+        # limited to layer 0 leaves nothing else changed; relative donor paths are the recipe's folder's
+        mats = lambda k2: {f'model.language_model.layers.0.mlp.experts.{x}.{w}_proj':   # noqa: E731
+                           (FF if w == 'down' else EMBD, EMBD if w == 'down' else FF, k2)
+                           for x in range(N_EXPERT) for w in ('gate', 'up', 'down')}
+        d4, p4 = self.donor_dir('d4', mats(8))
+        d6, p6 = self.donor_dir('d6', mats(12))
+        pre = 'model.language_model.layers.0.mlp.experts'
+        for order in ((p4, p6), (p6, p4)):
+            path = self.recipe('r.json', gguf=self.gguf, exl3=self.exl3, out=self.out,
+                               promote=[{'donor': os.path.basename(order[0]), 'rates': [2.0, 3.0]},
+                                        {'donor': os.path.basename(order[1]), 'rates': [2.0, 3.0], 'layers': '0'}])
+            p = self.run_bare('--recipe', path)
+            g = self.open(self.out)
+            self.check_exl3(g, 'blk.0.ffn_gate_exps.weight', [ref_blob(d6.mats[f'{pre}.0.gate_proj']),
+                                                              ref_blob(d6.mats[f'{pre}.1.gate_proj'])], [12, 12])
+            for which in ('up', 'down'):
+                m = [self.x.mats[f'{pre}.{x}.{which}_proj'] for x in range(N_EXPERT)]
+                self.check_exl3(g, f'blk.0.ffn_{which}_exps.weight', [ref_blob(x) for x in m], [x[2] for x in m])
+            self.assertIn('2 of 6 main-layer expert matrices promoted', p.stdout)
+            self.assertEqual(len(json.loads(g.get('strata.exl3.recipe'))['promote']), 2)
+        bad = self.recipe('bad.json', gguf=self.gguf, exl3=self.exl3, out=self.out, promote=[{'donor': p4}])
+        self.assertIn('"promote" is a list', self.run_bare('--recipe', bad, ok=False).stderr)
+
+
 if __name__ == '__main__':
     unittest.main()

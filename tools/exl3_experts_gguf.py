@@ -30,9 +30,11 @@ those of the EXL3 directory given after it (e.g. --dense OTHER_QUANT).
 --donor DIR --donor-rates 3.0,3.5 promotes: each main layer expert matrix whose --exl3 rate is one of those takes the
 donor quant's (trellis, suh, svh) where the donor's rate is higher, e.g. a per-expert allocation's low-rate experts
 from a flat 4-bit quant.  The MTP layer's experts stay --exl3's.  --donor-layers 20-29,35 promotes in those layers
-only.
+only.  A recipe's "promote" list adds rules of the same kind, [{"donor": DIR, "rates": [3.0], "layers": "20-29"}, ...]
+("layers" optional), after --donor's: each expert matrix takes the highest rate among --exl3's and the donors of the
+rules that cover its layer and its --exl3 rate, e.g. a flat 4-bit donor everywhere and a 5-bit one in a few layers.
 
---recipe FILE takes the options from a JSON file (keys gguf, exl3, out, donor, donor_rates, head, dense, mtp; a
+--recipe FILE takes the options from a JSON file (keys gguf, exl3, out, donor, donor_rates, donor_layers, promote, head, dense, mtp, split, reuse; a
 path relative to the file's folder; head / dense / mtp true for --exl3's linears or a directory); an option given on
 the command line wins.  --save-recipe FILE writes the options in effect as such a file.  The output records them in
 strata.exl3.recipe.  --dry-run prints what the output would hold (sizes, rates per layer, bits per weight) and writes
@@ -280,7 +282,7 @@ def reuse_find(directory, fn):
     return None
 
 
-RECIPE_KEYS = ('gguf', 'exl3', 'out', 'donor', 'donor_rates', 'donor_layers', 'head', 'dense', 'mtp', 'split', 'reuse')
+RECIPE_KEYS = ('gguf', 'exl3', 'out', 'donor', 'donor_rates', 'donor_layers', 'promote', 'head', 'dense', 'mtp', 'split', 'reuse')
 
 
 def load_recipe(a, path):
@@ -296,7 +298,12 @@ def load_recipe(a, path):
         v = r.get(key)
         if v is None or v is False or getattr(a, key) is not None:
             continue
-        if key == 'split':
+        if key == 'promote':
+            if not isinstance(v, list) or not all(isinstance(x, dict) and {'donor', 'rates'} <= set(x) <= {'donor', 'rates', 'layers'}
+                                                  and isinstance(x['rates'], list) for x in v):
+                raise SystemExit(f'{path}: "promote" is a list of {{"donor": DIR, "rates": [BITS, ...], "layers": "20-29"}}')
+            v = [dict(x, donor=at(x['donor'])) for x in v]
+        elif key == 'split':
             v = int(v)
         elif key == 'donor_layers':
             v = str(v)
@@ -318,6 +325,8 @@ def recipe_of(a):
         r['donor_rates'] = [float(x) for x in a.donor_rates.split(',') if x]
         if a.donor_layers:
             r['donor_layers'] = a.donor_layers
+    if a.promote:
+        r['promote'] = [dict(x, donor=ab(x['donor'])) for x in a.promote]
     for key in ('head', 'dense', 'mtp'):
         v = getattr(a, key)
         if v is not None:
@@ -327,6 +336,38 @@ def recipe_of(a):
     if a.reuse:
         r['reuse'] = ab(a.reuse)
     return r
+
+
+def rules_text(a):
+    """The promotion rules in words, --donor's first."""
+    out = [f'{a.donor_rates} from {a.donor}' + (f' in layers {a.donor_layers}' if a.donor_layers else '')] if a.donor else []
+    for x in a.promote or []:
+        out.append(f'{",".join(str(float(r)) for r in x["rates"])} from {x["donor"]}' +
+                   (f' in layers {x["layers"]}' if x.get('layers') else ''))
+    return out
+
+
+def layer_set(text, what):
+    """'20-29,35' -> {20, ..., 29, 35}."""
+    layers = set()
+    for part in str(text).split(','):
+        m = re.match(r'^\s*(\d+)\s*(?:-\s*(\d+)\s*)?$', part)
+        if not m or (m.group(2) and int(m.group(2)) < int(m.group(1))):
+            raise SystemExit(f'{what}: {part!r} is not a layer or a range like 20-29')
+        layers.update(range(int(m.group(1)), int(m.group(2) or m.group(1)) + 1))
+    return layers
+
+
+def rate_set(rates, what):
+    """['3.0', 3.5] -> {6, 7} (K2s)."""
+    out = set()
+    for r in rates:
+        if r == '':
+            continue
+        if float(r) * 2 != int(float(r) * 2) or not 1 <= float(r) <= 8:
+            raise SystemExit(f'{what}: {r} is not a rate in half bits from 1 to 8')
+        out.add(int(float(r) * 2))
+    return out
 
 
 def report(g, a, plan, rates, n_main, promoted):
@@ -339,8 +380,10 @@ def report(g, a, plan, rates, n_main, promoted):
         kinds[k] = (n + 1, b + size)
     total = sum(p[3] for p in plan)
     print(f'source  {a.gguf} ({g.get("general.architecture")}, {n_main} main layers, {gib(g.size):.2f} GiB)')
-    print(f'EXL3    {a.exl3}' + (f'; donor {a.donor}, rates {a.donor_rates} promoted' if a.donor else ''))
-    if a.donor:
+    print(f'EXL3    {a.exl3}')
+    for rule in rules_text(a):
+        print(f'        promoted: {rule}')
+    if promoted[1]:
         n, t, before, after = promoted
         print(f'        {n} of {t} main-layer expert matrices promoted: average {before / t / 2:.3f} -> {after / t / 2:.3f} bits')
     for k, (n, b) in kinds.items():
@@ -382,6 +425,7 @@ def main():
     ap.add_argument('--split', type=int, metavar='N', help='write the experts as N files of consecutive layers (see above)')
     ap.add_argument('--reuse', metavar='DIR', help='with --split: link experts files of the same hash from DIR')
     ap.add_argument('--gguf', help='the GGUF (its first shard, for a split model)')
+    ap.set_defaults(promote=None)   # a recipe's "promote" rules
     ap.add_argument('--exl3',
                     help='the EXL3 model\'s directory (its .safetensors): the routed experts, and the parts below given no '
                          'directory of their own')
@@ -413,20 +457,14 @@ def main():
         raise SystemExit('--donor and --donor-rates go together')
     if a.donor_layers and not a.donor:
         raise SystemExit('--donor-layers goes with --donor')
-    donor_layers = None   # main layers to promote in (None: all)
-    if a.donor_layers:
-        donor_layers = set()
-        for part in a.donor_layers.split(','):
-            m = re.match(r'^\s*(\d+)\s*(?:-\s*(\d+)\s*)?$', part)
-            if not m or (m.group(2) and int(m.group(2)) < int(m.group(1))):
-                raise SystemExit(f'--donor-layers: {part!r} is not a layer or a range like 20-29')
-            donor_layers.update(range(int(m.group(1)), int(m.group(2) or m.group(1)) + 1))
-    promote = set()   # K2s of --exl3's expert matrices to take from the donor
-    for r in (a.donor_rates or '').split(','):
-        if r and (float(r) * 2 != int(float(r) * 2) or not 1 <= float(r) <= 8):
-            raise SystemExit(f'--donor-rates: {r} is not a rate in half bits from 1 to 8')
-        if r:
-            promote.add(int(float(r) * 2))
+    # promotion rules: (donor directory, --exl3 K2s to promote, main layers or None for all)
+    rules = []
+    if a.donor:
+        rules.append((a.donor, rate_set(a.donor_rates.split(','), '--donor-rates'),
+                      layer_set(a.donor_layers, '--donor-layers') if a.donor_layers else None))
+    for x in a.promote or []:
+        rules.append((x['donor'], rate_set(x['rates'], 'promote rates'),
+                      layer_set(x['layers'], 'promote layers') if x.get('layers') else None))
 
     g = Gguf(a.gguf)
     arch = g.get('general.architecture')
@@ -434,8 +472,9 @@ def main():
         raise SystemExit(f'{a.gguf}: architecture {arch}, this tool takes qwen4exp')
     n_layer = g.get(f'{arch}.block_count')
     n_main = n_layer - (g.get(f'{arch}.nextn_predict_layers') or 0)
-    if donor_layers and max(donor_layers) >= n_main:
-        raise SystemExit(f'--donor-layers: the main layers are 0..{n_main - 1}')
+    for _, _, layers in rules:
+        if layers and max(layers) >= n_main:
+            raise SystemExit(f'--donor-layers / promote layers: the main layers are 0..{n_main - 1}')
     n_expert = g.get(f'{arch}.expert_count')
     dirs = {}   # the EXL3 sources, read once a directory
 
@@ -447,7 +486,7 @@ def main():
         return dirs[d]
 
     st = source(None)
-    donor = source(a.donor) if a.donor else None
+    rules = [(source(d), k2s, layers) for d, k2s, layers in rules]
 
     # the output's tensor infos and where each one's bytes come from
     plan = []   # (name, dims, type, size, source: ('copy', off) | ('exl3', layer, which, k, n, srcs) | ('dense', ...))
@@ -494,14 +533,17 @@ def main():
             srcs, k2s = [], []
             for e in range(n_expert):
                 k2 = rate(st, e)
-                if donor and layer < n_main and (donor_layers is None or layer in donor_layers):   # promotion: the donor's where higher
+                own, best = k2, st
+                covered = [r for r in rules if layer < n_main and (r[2] is None or layer in r[2])]
+                for donor, asked, _ in covered:   # promotion: the highest rate among the donors that cover it
+                    if own in asked and rate(donor, e) > k2:
+                        k2, best = rate(donor, e), donor
+                if covered:
                     promoted[1] += 1
-                    promoted[2] += k2
-                    if k2 in promote and rate(donor, e) > k2:
-                        k2 = rate(donor, e)
-                        promoted[0] += 1
+                    promoted[2] += own
+                    promoted[0] += best is not st
                     promoted[3] += k2
-                srcs.append(donor if k2 != rate(st, e) else st)
+                srcs.append(best)
                 k2s.append(k2)
             size = sum((k * n // 256) * (16 * k2 + 2) for k2 in k2s)
             if len(set(k2s)) > 1:   # experts of their own rates: back to back at their sizes, the rates in a KV
@@ -535,10 +577,13 @@ def main():
     for name, k2s in rates.items():   # GGUF array (9) of uint8 (0): K2 per expert (a dense tensor's: per part), the type the widest
         kv.append(('strata.exl3.rates.' + name, 9, struct.pack('<IQ', 0, len(k2s)) + bytes(k2s), k2s))
     note = 'routed experts from EXL3 ' + os.path.basename(os.path.normpath(a.exl3))
-    if donor:
+    if a.donor:
         note += f', its {a.donor_rates} promoted from ' + os.path.basename(os.path.normpath(a.donor))
         if a.donor_layers:
             note += f' in layers {a.donor_layers}'
+    for x in a.promote or []:
+        note += (f', its {",".join(str(float(r)) for r in x["rates"])} promoted from ' + os.path.basename(os.path.normpath(x['donor'])) +
+                 (f' in layers {x["layers"]}' if x.get('layers') else ''))
     tail = [kv_str('strata.exl3.experts', note), kv_str('strata.exl3.layout', 'band128')]
 
     files = []   # --split: (file name, its tensors, its hash) for each experts file, then the source's other shards
@@ -580,9 +625,9 @@ def main():
         inner, vsrc = v_heads(g, arch)
     else:
         inner, vsrc = None, None
-    if donor:
+    if rules:
         n, total, before, after = promoted
-        print(f'{n} of {total} main-layer expert matrices promoted from {a.donor}: '
+        print(f'{n} of {total} main-layer expert matrices promoted from {" and ".join(r for r in [a.donor] + [x["donor"] for x in a.promote or []] if r)}: '
               f'average {before / total / 2:.3f} -> {after / total / 2:.3f} bits', flush=True)
 
     def body(o, entry):
