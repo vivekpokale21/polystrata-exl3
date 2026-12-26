@@ -119,7 +119,7 @@ class ConverterTest(unittest.TestCase):
             for e in range(N_EXPERT):
                 x.add(f'{pre}.mlp.experts.{e}.gate_proj', EMBD, FF, 4 + 2 * e + il)   # rates of their own
                 x.add(f'{pre}.mlp.experts.{e}.up_proj', EMBD, FF, 8)
-                x.add(f'{pre}.mlp.experts.{e}.down_proj', FF, EMBD, 10)
+                x.add(f'{pre}.mlp.experts.{e}.down_proj', FF, EMBD, 10 - 2 * e)   # mixed: the last tensor of a file
             x.add(f'{pre}.mlp.shared_expert.gate_proj', EMBD, FF, 12)
         x.add('model.language_model.layers.0.linear_attn.in_proj_qkv', EMBD, QK + INNER, 12)
         x.add('model.language_model.layers.0.linear_attn.in_proj_z', EMBD, INNER, 10)    # mixed parts
@@ -318,9 +318,9 @@ class ConverterTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.out))
         self.assertIn('EXL3 experts', p.stdout)
         self.assertIn('EXL3 linears', p.stdout)
-        self.assertIn('layer  0       gate 2..3      up 4         down 5', p.stdout)
+        self.assertIn('layer  0       gate 2..3      up 4         down 4..5', p.stdout)
         self.assertIn('layer  1 (MTP) gate 2.5..3.5', p.stdout)
-        self.assertIn('matrices by rate: 2: 1, 3: 1, 4: 2, 5: 2', p.stdout)
+        self.assertIn('matrices by rate: 2: 1, 3: 1, 4: 3, 5: 1', p.stdout)
 
 
     def split_files(self, out):
@@ -352,6 +352,8 @@ class ConverterTest(unittest.TestCase):
         for i, pre in ((0, 'model.language_model.layers.0'), (1, 'mtp.layers.0')):
             e = self.open(os.path.join(outdir, names[i]))
             self.assertEqual(e.get('strata.exl3.key'), names[i].split('.')[-2])
+            name, dims, ttype, off = e.tensors[-1]   # the last tensor fits the file at its type's (widest) rate
+            self.assertGreaterEqual(e.size - e.data_start - off, dims[0] * dims[1] // 256 * (16 * (ttype - 200) + 2) * dims[2])
             for which in ('gate', 'up', 'down'):
                 mats = [self.x.mats[f'{pre}.mlp.experts.{x}.{which}_proj'] for x in range(N_EXPERT)]
                 _, off = self.tensor(e, f'blk.{i}.ffn_{which}_exps.weight')

@@ -258,7 +258,7 @@ def expert_blob(st, prefix, k, n):
     return body + bytes(size - len(body)), k2
 
 
-FORMAT = 'exl3x-1'   # --split's hashes: change when what a file holds for the same inputs changes
+FORMAT = 'exl3x-2'   # --split's hashes: change when what a file holds for the same inputs changes
 
 
 def kv_str(key, value):
@@ -625,8 +625,9 @@ def main():
             mix = f' (experts {min(rates[name]) / 2}..{max(rates[name]) / 2})' if name in rates else ''
             print(f'{name}: EXL3 {(ttype - TYPE_EXL3_BASE) / 2} bits{mix}, {size / 2**20:.1f} MiB', flush=True)
 
-    def emit(path, kvs, entries):
-        """A GGUF of the KVs kvs and the tensors entries, written beside path and moved over it when whole."""
+    def emit(path, kvs, entries, pad_last=False):
+        """A GGUF of the KVs kvs and the tensors entries, written beside path and moved over it when whole.  pad_last:
+        zeros after the last tensor up to its size at its type's rate, the engine's bound for a tensor of mixed rates."""
         tmp = path + '.part'
         with open(tmp, 'wb') as o:
             o.write(struct.pack('<4sIQQ', b'GGUF', 3, len(entries), len(kvs)))
@@ -647,6 +648,10 @@ def main():
                 assert o.tell() == out_data + toff
                 body(o, entry)
                 o.write(bytes((-entry[3]) % align))   # copied tensors' sizes are whole alignments already
+            if pad_last and entries:
+                name, dims, ttype, size, _ = entries[-1]
+                bound = (dims[0] * dims[1] // 256) * (16 * (ttype - TYPE_EXL3_BASE) + 2) * (dims[2] if len(dims) > 2 else 1)
+                o.write(bytes(max(0, bound - (size + (-size) % align))))
         os.replace(tmp, path)
 
     if not a.split:
@@ -669,7 +674,7 @@ def main():
         own = [kv_str('strata.exl3.key', key)]
         if align != ALIGN_DEFAULT:
             own.insert(0, ('general.alignment', 4, struct.pack('<I', align), align))
-        emit(path, own, ents)
+        emit(path, own, ents, pad_last=True)
         wrote += sum(p[3] for p in ents)
         print(f'wrote {fn}')
     for sp, nm in linked:
