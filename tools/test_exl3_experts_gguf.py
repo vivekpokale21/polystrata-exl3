@@ -141,7 +141,8 @@ class ConverterTest(unittest.TestCase):
         return g
 
     def run_tool(self, *flags, ok=True):
-        p = subprocess.run([sys.executable, TOOL, '--gguf', self.gguf, '--exl3', self.exl3, '--out', self.out, *flags],
+        plain = [] if '--split' in flags else ['--split', '0']   # most tests read one file; split has its own
+        p = subprocess.run([sys.executable, TOOL, '--gguf', self.gguf, '--exl3', self.exl3, '--out', self.out, *plain, *flags],
                            capture_output=True, text=True)
         self.assertEqual(p.returncode == 0, ok, p.stdout + p.stderr)
         return p
@@ -284,7 +285,8 @@ class ConverterTest(unittest.TestCase):
         return path
 
     def run_bare(self, *flags, ok=True):
-        p = subprocess.run([sys.executable, TOOL, *flags], capture_output=True, text=True)
+        plain = [] if {'--split', '--show', '--disk'} & set(flags) else ['--split', '0']
+        p = subprocess.run([sys.executable, TOOL, *plain, *flags], capture_output=True, text=True)
         self.assertEqual(p.returncode == 0, ok, p.stdout + p.stderr)
         return p
 
@@ -298,7 +300,7 @@ class ConverterTest(unittest.TestCase):
         self.check_exl3(g, 'output.weight', [ref_blob(self.x.mats['lm_head'])], [16])
         rec = json.loads(g.get('strata.exl3.recipe'))
         self.assertEqual(rec, {'gguf': os.path.abspath(self.gguf), 'exl3': os.path.abspath(self.exl3),
-                               'out': os.path.abspath(self.out), 'dense': True, 'head': True})
+                               'out': os.path.abspath(self.out), 'dense': True, 'head': True, 'split': 0})
         # the command line wins; --save-recipe writes the options in effect, and reading it back builds the same file
         other = os.path.join(self.tmp.name, 'other.gguf')
         saved = os.path.join(self.tmp.name, 'saved.json')
@@ -508,6 +510,36 @@ class ConverterTest(unittest.TestCase):
         p = self.run_bare('--gguf', src1, '--exl3', self.exl3, '--out', out, '--split', '1', '--engram', wrong, ok=False)
         self.assertIn('--engram', p.stderr)
         self.assertIn('--engram goes with --split', self.run_tool('--engram', table, ok=False).stderr)
+
+
+    def test_plain_links_the_other_shards(self):
+        # without --split: the source's second file linked beside the output under its numbered name; the output
+        # keeps the source's split keys (a standard split GGUF); an output not named -00001-of-00002 gets a note
+        d = self.tmp.name
+        src1, src2 = os.path.join(d, 'src-00001-of-00002.gguf'), os.path.join(d, 'src-00002-of-00002.gguf')
+        write_gguf(src1, self.kvs + [('split.no', 2, struct.pack('<H', 0)), ('split.count', 2, struct.pack('<H', 2))], self.tensors)
+        write_gguf(src2, [('split.no', 2, struct.pack('<H', 1)), ('split.count', 2, struct.pack('<H', 2))],
+                   [('per_layer_token_embd.weight', [8, 8], 8)])
+        os.mkdir(os.path.join(d, 'p'))
+        out = os.path.join(d, 'p', 'm-00001-of-00002.gguf')
+        p = self.run_bare('--gguf', src1, '--exl3', self.exl3, '--out', out)
+        self.assertIn('linked m-00002-of-00002.gguf', p.stdout)
+        self.assertTrue(os.path.samefile(os.path.join(d, 'p', 'm-00002-of-00002.gguf'), src2))
+        g = self.open(out)
+        self.assertEqual(g.get('split.count'), 2)
+        self.assertIsNone(g.get('strata.split.files'))
+        self.assertNotIn('linked', self.run_bare('--gguf', src1, '--exl3', self.exl3, '--out', out).stdout)   # already there
+        p = self.run_bare('--gguf', src1, '--exl3', self.exl3, '--out', os.path.join(d, 'p', 'plain.gguf'))
+        self.assertIn('link the source', p.stdout)
+
+
+    def test_split_is_the_default(self):
+        p = subprocess.run([sys.executable, TOOL, '--gguf', self.gguf, '--exl3', self.exl3, '--out', self.out],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        _, names = self.split_files(self.out)
+        self.assertEqual(len(names), 2)   # 2 layers here: min(4, layers) files of a layer each
+        self.assertEqual(json.loads(self.open(self.out).get('strata.exl3.recipe'))['split'], conv.SPLIT_DEFAULT)
 
 
 if __name__ == '__main__':

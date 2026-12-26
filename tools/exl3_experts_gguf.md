@@ -8,15 +8,16 @@ suh and svh, reordered for the kernels. It needs Python 3 and no other package.
 ## A first build
 
 ```
-python tools/exl3_experts_gguf.py --gguf Qwen4-...-00001-of-00002.gguf --exl3 kfc-3.50bpw --dense --out out/model.gguf --split 4
+python tools/exl3_experts_gguf.py --gguf Qwen4-...-00001-of-00002.gguf --exl3 kfc-3.50bpw --dense --out out/model.gguf
 ```
 
 - `--gguf`: the GGUF the rest comes from (metadata, token tables, norms, router). For a split GGUF, its first file.
 - `--exl3`: the EXL3 quant's folder (its `.safetensors` and `config.json`).
 - `--dense`: also the attention, gated delta net and shared expert linears from EXL3. `--head` takes the output
   matrix, `--mtp` the MTP layer's linears. Each takes a folder of its own after it, e.g. `--dense OTHER_QUANT`.
-- `--split N`: write the output as several files (below). Without it the output is one file in place of the GGUF's
-  first one, and the GGUF's other files have to be linked beside it under the output's name.
+- `--split N`: the number of experts files of the output (below), 4 by default. `--split 0` writes a standard
+  numbered GGUF instead, which any strata-poly opens: name the output `NAME-00001-of-0000N.gguf` with the source's
+  count and the source's other files are hard-linked beside it under the same numbering.
 
 ## Recipes
 
@@ -57,7 +58,7 @@ layer and its `--exl3` rate. The MTP layer's experts are never promoted.
 
 ## Split output
 
-With `--split N` the output is:
+By default (`--split 4`) the output is:
 
 - `OUT`: the metadata and every tensor but the routed experts.
 - N files of the experts of consecutive layers, named `OUT-stem.experts-L00-L09.<hash>.gguf`. The hash covers what is
@@ -65,7 +66,8 @@ With `--split N` the output is:
 - Hard links to the GGUF's other files (Qwen4's per-layer n-gram table), or to `--engram FILE` in place of the one
   that holds that table.
 
-`OUT` lists these files, and strata-poly opens exactly those. A rebuild keeps every experts file already there under
+`OUT` lists these files, and strata-poly opens exactly those (strata-poly from the change that reads that list on;
+an older one, or another GGUF reader, needs `--split 0`). A rebuild keeps every experts file already there under
 its hash, so a change to a few layers writes only their file and `OUT`. Experts files that are no longer listed are
 removed. `--reuse DIR` links files of the same hash from another output's folder, so variants share them on disk.
 Hard links need the output on the same disk as the files linked.

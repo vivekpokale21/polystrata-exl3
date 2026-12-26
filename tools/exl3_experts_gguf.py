@@ -40,15 +40,16 @@ the command line wins.  --save-recipe FILE writes the options in effect as such 
 strata.exl3.recipe.  --dry-run prints what the output would hold (sizes, rates per layer, bits per weight) and writes
 nothing.
 
---split N writes the output as several files: OUT (the metadata and every tensor but the routed experts), N files
+The output is split by default (--split 4; --split 0 for one numbered GGUF, below).  --split N writes it as several files: OUT (the metadata and every tensor but the routed experts), N files
 of the experts of consecutive layers, OUT's stem + .experts-L00-L09.<hash>.gguf (the hash of what is in them: their
 sources' files, sizes and dates, rates and donors), and hard links to the source's other shards; OUT's
 strata.split.files names them (the engine opens exactly those).  A file already there under its hash is kept, so a
 rebuild that changes some layers writes only theirs and the first file; --reuse DIR links such files from another
 output's folder (variants share them); this output's experts files no longer named are removed.
 
-Without --split the output is the first shard only: the other shards of a split model (Qwen4's per_layer_token_embd) are the
-source's, unchanged - link them beside the output under the output's name pattern.  The EXL3 quant and the GGUF must
+With --split 0 the output is a standard numbered GGUF (any strata-poly opens it): its first file, and the source's other files (Qwen4's
+per_layer_token_embd), unchanged, hard-linked beside it under its numbered names when OUT ends in -00001-of-NNNNN.gguf
+with the source's count.  The EXL3 quant and the GGUF must
 be of the same model.  Only mul1 quants are taken.  Needs no third-party package.  Tests: test_exl3_experts_gguf.py.
 
 --verify checks an output against what its options make; --show FILE prints what a converted file holds; --disk DIR...
@@ -300,6 +301,7 @@ def expert_blob(st, prefix, k, n):
     return body + bytes(size - len(body)), k2
 
 
+SPLIT_DEFAULT = 4      # experts files of a split output (about 3-4 GB each for Qwen4-35B-A3B)
 FORMAT = 'exl3x-2'   # --split's hashes: change when what a file holds for the same inputs changes
 
 
@@ -311,6 +313,19 @@ def kv_str(key, value):
 def kv_strs(key, values):
     raw = struct.pack('<IQ', 8, len(values)) + b''.join(struct.pack('<Q', len(v.encode())) + v.encode() for v in values)
     return (key, 9, raw, list(values))
+
+
+def link_beside(sp, path):
+    """A hard link of sp at path (False: already there, the same file or a copy of its size)."""
+    if os.path.exists(path):
+        if not os.path.samefile(path, sp) and os.path.getsize(path) != os.path.getsize(sp):
+            raise SystemExit(f'{path} is there and is not {sp}: move it away')
+        return False
+    try:
+        os.link(sp, path)
+    except OSError as e:
+        raise SystemExit(f'cannot link {sp} beside the output ({e}): the output folder must be on the same disk')
+    return True
 
 
 def reuse_find(directory, fn):
@@ -372,8 +387,7 @@ def recipe_of(a):
         v = getattr(a, key)
         if v is not None:
             r[key] = True if v == '' else ab(v)
-    if a.split:
-        r['split'] = a.split
+    r['split'] = a.split
     if a.reuse:
         r['reuse'] = ab(a.reuse)
     if a.engram:
@@ -617,7 +631,8 @@ def main():
     ap.add_argument('--disk', nargs='+', metavar='DIR', help='print the outputs in these folders: bytes held, shared, freed')
     ap.add_argument('--vram-gib', type=float, metavar='GIB', help='with --dry-run / --show: about how many experts that holds')
     ap.add_argument('--engram', metavar='FILE', help='with --split: this per_layer_token_embd file in place of the source\'s')
-    ap.add_argument('--split', type=int, metavar='N', help='write the experts as N files of consecutive layers (see above)')
+    ap.add_argument('--split', type=int, metavar='N', help=f'write the experts as N files of consecutive layers (default {SPLIT_DEFAULT}; '
+                                                            f'0: one standard numbered GGUF)')
     ap.add_argument('--reuse', metavar='DIR', help='with --split: link experts files of the same hash from DIR')
     ap.add_argument('--gguf', help='the GGUF (its first shard, for a split model)')
     ap.set_defaults(promote=None)   # a recipe's "promote" rules
@@ -648,8 +663,10 @@ def main():
     missing = [f'--{k}' for k in ('gguf', 'exl3', 'out') if not getattr(a, k)]
     if missing:
         raise SystemExit(f'{", ".join(missing)} needed (on the command line or in --recipe)')
-    if a.split is not None and a.split < 1:
-        raise SystemExit('--split takes the number of experts files, 1 or more')
+    if a.split is None:
+        a.split = SPLIT_DEFAULT
+    if a.split < 0:
+        raise SystemExit('--split takes the number of experts files (0: one standard numbered GGUF)')
     if a.reuse and not a.split:
         raise SystemExit('--reuse goes with --split')
     if a.engram and not a.split:
@@ -797,8 +814,9 @@ def main():
     stem = os.path.basename(a.out[:-5] if a.out.endswith('.gguf') else a.out)
     if a.split:
         layers = list(range(n_layer))
-        for gi in range(a.split):
-            lo, hi = layers[gi * n_layer // a.split], layers[(gi + 1) * n_layer // a.split - 1]
+        n_files = min(a.split, n_layer)   # a file holds one layer at least
+        for gi in range(n_files):
+            lo, hi = layers[gi * n_layer // n_files], layers[(gi + 1) * n_layer // n_files - 1]
             ents = [p for p in plan if p[4][0] == 'exl3' and lo <= p[4][1] <= hi]
             desc = [FORMAT, align, [(nm, dims, tt, sz, src[1], src[2],
                                      [(srcs.ident, k2) for srcs, k2 in zip(src[5], rates.get(nm) or [tt - TYPE_EXL3_BASE] * n_expert)])
@@ -825,8 +843,25 @@ def main():
                 raise SystemExit(f'--engram: {a.engram} is not a {table} {want[1]} file of one tensor')
             linked[at[0]] = (a.engram, os.path.basename(a.engram))
 
+    plain = []   # without --split: (source shard, path) for the source's other shards beside the output, numbered like it
+    plain_note = None
+    n_src = g.get('split.count') or 1
+    if not a.split and n_src > 1:
+        m = re.match(r'^(.*)-00001-of-(\d{5})\.gguf$', a.gguf)
+        mo = re.match(r'^(.*)-00001-of-(\d{5})\.gguf$', os.path.abspath(a.out))
+        if m and mo and int(mo.group(2)) == n_src:
+            plain = [(f'{m.group(1)}-{i:05d}-of-{m.group(2)}.gguf', f'{mo.group(1)}-{i:05d}-of-{mo.group(2)}.gguf')
+                     for i in range(2, n_src + 1)]
+        else:
+            plain_note = (f'note: the source has {n_src} files and {os.path.basename(a.out)} is not named -00001-of-{n_src:05d}.gguf: '
+                          f'link the source\'s other files beside it under the output\'s numbered names yourself')
+
     if a.dry_run:
         report(g, a, plan, rates, n_main, promoted)
+        for sp, path in plain:
+            print(f'        {os.path.basename(path)} (the source\'s {os.path.basename(sp)}, linked)')
+        if plain_note:
+            print(plain_note)
         if a.split:
             print(f'files   {os.path.basename(a.out)} (metadata, kept and EXL3 linear tensors: written)')
             for fn, ents, key in files:
@@ -931,6 +966,11 @@ def main():
 
     if not a.split:
         emit(a.out, kv + tail, plan)
+        for sp, path in plain:
+            if link_beside(sp, path):
+                print(f'linked {os.path.basename(path)} (the source\'s {os.path.basename(sp)})')
+        if plain_note:
+            print(plain_note)
         print(f'wrote {a.out}: {len(plan)} tensors, {n_exl3} of them EXL3 experts, {n_dense} EXL3 dense')
         return 0
 
@@ -952,16 +992,8 @@ def main():
         wrote += sum(p[3] for p in ents)
         print(f'wrote {fn}')
     for sp, nm in linked:
-        path = os.path.join(out_dir, nm)
-        if os.path.exists(path):
-            if not os.path.samefile(path, sp) and os.path.getsize(path) != os.path.getsize(sp):
-                raise SystemExit(f'{path} is there and is not {sp}: move it away')
-            continue
-        try:
-            os.link(sp, path)
-        except OSError as e:
-            raise SystemExit(f'cannot link {sp} beside the output ({e}): the output folder must be on the same disk')
-        print(f'linked {nm}')
+        if link_beside(sp, os.path.join(out_dir, nm)):
+            print(f'linked {nm}')
     names = [fn for fn, _, _ in files] + [nm for _, nm in linked]
     first = [p for p in plan if p[4][0] != 'exl3']
     emit(a.out, kv + [kv_strs('strata.split.files', names)] + tail, first)
