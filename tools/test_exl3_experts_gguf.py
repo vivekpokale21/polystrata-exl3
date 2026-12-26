@@ -8,14 +8,18 @@ KV against the input."""
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import random
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'exl3_experts_gguf.py')
 sys.path.insert(0, os.path.dirname(TOOL))
@@ -433,6 +437,77 @@ class ConverterTest(unittest.TestCase):
             self.assertEqual(len(json.loads(g.get('strata.exl3.recipe'))['promote']), 2)
         bad = self.recipe('bad.json', gguf=self.gguf, exl3=self.exl3, out=self.out, promote=[{'donor': p4}])
         self.assertIn('"promote" is a list', self.run_bare('--recipe', bad, ok=False).stderr)
+
+
+    def test_checks_before_writing(self):
+        # a config.json of another model, a matrix without mul1, an unknown architecture: refused, nothing written
+        with open(os.path.join(self.exl3, 'config.json'), 'w', encoding='utf-8') as f:
+            json.dump({'quantization_config': {'quant_method': 'exl3'}, 'text_config': {'num_experts': N_EXPERT + 1}}, f)
+        self.assertIn('num_experts', self.run_tool(ok=False).stderr)
+        with open(os.path.join(self.exl3, 'config.json'), 'w', encoding='utf-8') as f:
+            json.dump({'quantization_config': {'quant_method': 'gptq'}}, f)
+        self.assertIn('not an EXL3 quant', self.run_tool(ok=False).stderr)
+        os.remove(os.path.join(self.exl3, 'config.json'))
+        self.x.add('mtp.layers.0.mlp.experts.1.down_proj', FF, EMBD, 1)   # the last matrix at 0.5 bits
+        self.x.write(self.exl3)
+        self.assertIn('not one the kernels take', self.run_tool(ok=False).stderr)
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_space_check(self):
+        # too little room: refused before anything is written (in process, the free space faked)
+        argv = ['x', '--gguf', self.gguf, '--exl3', self.exl3, '--out', self.out]
+        with mock.patch.object(sys, 'argv', argv), \
+                mock.patch.object(conv.shutil, 'disk_usage', return_value=shutil._ntuple_diskusage(1 << 40, 1 << 40, 1 << 20)), \
+                self.assertRaises(SystemExit) as cm, contextlib.redirect_stdout(io.StringIO()):
+            conv.main()
+        self.assertIn('GiB free', str(cm.exception.code))
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_verify(self):
+        self.run_tool('--dense', '--head')
+        self.assertIn('verified', self.run_tool('--dense', '--head', '--verify').stdout)
+        self.assertIn('these options make', self.run_tool('--verify', ok=False).stderr)   # other options, other output
+        g = self.open(self.out)
+        _, off = self.tensor(g, 'blk.0.ffn_up_exps.weight')
+        with open(self.out, 'r+b') as f:   # one byte of an expert flipped
+            f.seek(g.data_start + off + 100)
+            b = f.read(1)
+            f.seek(-1, 1)
+            f.write(bytes([b[0] ^ 1]))
+        self.assertIn('blk.0.ffn_up_exps.weight', self.run_tool('--dense', '--head', '--verify', ok=False).stderr)
+
+    def test_show_and_disk(self):
+        self.run_tool('--dense')
+        p = self.run_bare('--show', self.out, '--vram-gib', '0.01')
+        self.assertIn('"dense": true', p.stdout)
+        self.assertIn('layer  0       gate 2..3      up 4         down 4..5', p.stdout)
+        self.assertIn('experts in 0.01 GiB', p.stdout)
+        saved = os.path.join(self.tmp.name, 'shown.json')
+        self.run_bare('--show', self.out, '--save-recipe', saved)
+        with open(saved, encoding='utf-8') as f:
+            self.assertEqual(json.load(f)['dense'], True)
+        p = self.run_bare('--disk', self.tmp.name)
+        self.assertIn(self.out, p.stdout)
+
+    def test_engram(self):
+        # --engram: a table file of the same dims in place of the source shard that holds it; another refused
+        d = self.tmp.name
+        src1, src2 = os.path.join(d, 'src-00001-of-00002.gguf'), os.path.join(d, 'src-00002-of-00002.gguf')
+        write_gguf(src1, self.kvs + [('split.no', 2, struct.pack('<H', 0)), ('split.count', 2, struct.pack('<H', 2))], self.tensors)
+        write_gguf(src2, [('split.no', 2, struct.pack('<H', 1)), ('split.count', 2, struct.pack('<H', 2))],
+                   [('per_layer_token_embd.weight', [8, 8], 8)])
+        table = os.path.join(d, 'engram-Q8_0.gguf_file')
+        write_gguf(table, [], [('per_layer_token_embd.weight', [8, 8], 8)])
+        out = os.path.join(d, 'o', 'm.gguf')
+        self.run_bare('--gguf', src1, '--exl3', self.exl3, '--out', out, '--split', '1', '--engram', table)
+        _, names = self.split_files(out)
+        self.assertEqual(names[-1], 'engram-Q8_0.gguf_file')
+        self.assertTrue(os.path.samefile(os.path.join(d, 'o', names[-1]), table))
+        wrong = os.path.join(d, 'wrong.gguf_file')
+        write_gguf(wrong, [], [('per_layer_token_embd.weight', [8, 16], 8)])
+        p = self.run_bare('--gguf', src1, '--exl3', self.exl3, '--out', out, '--split', '1', '--engram', wrong, ok=False)
+        self.assertIn('--engram', p.stderr)
+        self.assertIn('--engram goes with --split', self.run_tool('--engram', table, ok=False).stderr)
 
 
 if __name__ == '__main__':

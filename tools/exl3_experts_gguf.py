@@ -50,12 +50,17 @@ output's folder (variants share them); this output's experts files no longer nam
 Without --split the output is the first shard only: the other shards of a split model (Qwen4's per_layer_token_embd) are the
 source's, unchanged - link them beside the output under the output's name pattern.  The EXL3 quant and the GGUF must
 be of the same model.  Only mul1 quants are taken.  Needs no third-party package.  Tests: test_exl3_experts_gguf.py.
+
+--verify checks an output against what its options make; --show FILE prints what a converted file holds; --disk DIR...
+the bytes outputs hold and share; --engram FILE (with --split) links that table file in place of the source's.  The
+whole guide: tools/exl3_experts_gguf.md.
 """
 import argparse
 import hashlib
 import json
 import os
 import re
+import shutil
 import struct
 import sys
 
@@ -168,9 +173,7 @@ class SafeTensors:
 
 
 EXPERT = re.compile(r'^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$')
-# --dense: a main layer's linears from the EXL3 quant, the GGUF tensor's rows the EXL3 parts' stacked (one rate)
-DENSE = re.compile(r'^blk\.(\d+)\.(attn_qkv_gate|attn_qkv|attn_gate|ssm_out|attn_q|attn_k|attn_v|attn_output|ffn_gate_shexp|ffn_up_shexp|'
-                   r'ffn_down_shexp)\.weight$')
+# --dense: a main layer's linears from the EXL3 quant, the GGUF tensor's rows the EXL3 parts' stacked
 DENSE_PARTS = {
     'attn_qkv_gate': ['linear_attn.in_proj_qkv', 'linear_attn.in_proj_z'],
     'attn_qkv': ['linear_attn.in_proj_qkv'], 'attn_gate': ['linear_attn.in_proj_z'],   # GGUFs that keep them apart
@@ -182,8 +185,63 @@ DENSE_PARTS = {
 }
 
 
-def exl3_prefix(layer, n_main):
-    return f'mtp.layers.{layer - n_main}' if layer >= n_main else f'model.language_model.layers.{layer}'
+# What the tool knows of a GGUF architecture: where its layers are in the EXL3 checkpoint, which GGUF tensors --dense
+# takes and from which checkpoint matrices, and which config.json fields must agree with which GGUF keys ('{a}' the
+# architecture; n_main the main layers).  A new model of the same layout is a new entry, or this one if its names match.
+ARCHS = {
+    'qwen4exp': {   # Qwen4-35B-A3B, Qwen3.8-Flash-Next
+        'main': 'model.language_model.layers.{}', 'mtp': 'mtp.layers.{}', 'head': 'lm_head', 'dense': DENSE_PARTS,
+        'value_heads': True,   # gated delta net value heads in llama.cpp's order in the GGUF (v_heads)
+        'config': (('num_hidden_layers', 'n_main'), ('num_experts', '{a}.expert_count'),
+                   ('hidden_size', '{a}.embedding_length'), ('moe_intermediate_size', '{a}.expert_feed_forward_length')),
+    },
+}
+
+
+def dense_re(spec):
+    return re.compile(r'^blk\.(\d+)\.(' + '|'.join(sorted(spec['dense'], key=len, reverse=True)) + r')\.weight$')
+
+
+def exl3_prefix(spec, layer, n_main):
+    return spec['mtp'].format(layer - n_main) if layer >= n_main else spec['main'].format(layer)
+
+
+def check_config(directory, g, arch, spec, n_main):
+    """The EXL3 model in directory is of the GGUF's model (config.json against the GGUF's keys) and an EXL3 quant."""
+    path = os.path.join(directory, 'config.json')
+    if not os.path.exists(path):
+        print(f'note: {directory} has no config.json: not checked against the GGUF')
+        return
+    with open(path, encoding='utf-8') as f:
+        c = json.load(f)
+    method = (c.get('quantization_config') or {}).get('quant_method')
+    if method != 'exl3':
+        raise SystemExit(f'{directory}: quant_method {method!r} in config.json, not an EXL3 quant')
+    t = c.get('text_config', c)
+    for field, key in spec['config']:
+        want = n_main if key == 'n_main' else g.get(key.format(a=arch))
+        if t.get(field) is not None and want is not None and t.get(field) != want:
+            raise SystemExit(f'{directory} is not the GGUF\'s model: config.json {field} {t.get(field)}, the GGUF '
+                             f'{key.format(a=arch)} {want}')
+
+
+def check_matrix(st, prefix, k, n, k2=None):
+    """One EXL3 matrix of k inputs and n outputs is whole and of a rate the kernels take (and k2 if given): its rate."""
+    tr = st.info(prefix + '.trellis')
+    if tr['dtype'] != 'I16' or tr['shape'][:2] != [k // 16, n // 16] or tr['shape'][2] % 8:
+        raise SystemExit(f'{prefix}.trellis is {tr["dtype"]} {tr["shape"]}, expected I16 [{k // 16}, {n // 16}, 8 K2]')
+    rate = tr['shape'][2] // 8
+    if not 2 <= rate <= 16:   # (1 .. 8 bits in half bits, every one: exl3_format.hpp rate_ok)
+        raise SystemExit(f'{prefix}: rate {rate / 2} bits is not one the kernels take')
+    if k2 is not None and rate != k2:
+        raise SystemExit(f'{prefix}: {rate / 2} bits, not the planned {k2 / 2}')
+    for part, size in (('suh', k), ('svh', n)):
+        info = st.info(f'{prefix}.{part}')
+        if info['dtype'] != 'F16' or info['shape'] != [size]:
+            raise SystemExit(f'{prefix}.{part} is {info["dtype"]} {info["shape"]}, expected F16 [{size}]')
+    if prefix + '.mul1' not in st.where or struct.unpack('<I', st.read(prefix + '.mul1'))[0] != MUL1:
+        raise SystemExit(f'{prefix}: not a mul1 quant (codebook multiplier {MUL1:#x}); only mul1 is taken')
+    return rate
 
 
 def to_bands(tr, k, n, k2):
@@ -216,13 +274,7 @@ def v_heads(g, arch):
 def dense_blob(st, prefix, k, n, out_src=None, in_src=None):
     """One dense EXL3 matrix in the GGUF form, its outputs' 128-blocks in the order out_src (new block i = the
     checkpoint's out_src[i]) and its inputs' in in_src; and its rate."""
-    tr = st.info(prefix + '.trellis')
-    if tr['dtype'] != 'I16' or tr['shape'][:2] != [k // 16, n // 16]:
-        raise SystemExit(f'{prefix}.trellis is {tr["dtype"]} {tr["shape"]}, expected [{k // 16}, {n // 16}, 8 K2]')
-    k2 = tr['shape'][2] // 8
-    mul1 = st.where.get(prefix + '.mul1')
-    if mul1 is None or struct.unpack('<I', st.read(prefix + '.mul1'))[0] != MUL1:
-        raise SystemExit(f'{prefix}: not a mul1 quant; only mul1 is taken')
+    k2 = check_matrix(st, prefix, k, n)
     t = 16 * k2
     rows, suh, svh = st.read(prefix + '.trellis'), st.read(prefix + '.suh'), st.read(prefix + '.svh')
     if in_src is not None:   # 8 tile rows (128 inputs) a block, and suh with them
@@ -239,19 +291,7 @@ def dense_blob(st, prefix, k, n, out_src=None, in_src=None):
 
 def expert_blob(st, prefix, k, n):
     """One expert matrix as the GGUF tensor's per-expert bytes, and its rate in half bits."""
-    tr = st.info(prefix + '.trellis')
-    if tr['dtype'] != 'I16' or tr['shape'][:2] != [k // 16, n // 16] or tr['shape'][2] % 8:
-        raise SystemExit(f'{prefix}.trellis is {tr["dtype"]} {tr["shape"]}, expected I16 [{k // 16}, {n // 16}, 8 K2]')
-    k2 = tr['shape'][2] // 8
-    if not 2 <= k2 <= 16:   # (1 .. 8 bits in half bits, every one: exl3_format.hpp rate_ok)
-        raise SystemExit(f'{prefix}: rate {k2 / 2} bits is not one the kernels take')
-    for part, size in (('suh', k), ('svh', n)):
-        info = st.info(f'{prefix}.{part}')
-        if info['dtype'] != 'F16' or info['shape'] != [size]:
-            raise SystemExit(f'{prefix}.{part} is {info["dtype"]} {info["shape"]}, expected F16 [{size}]')
-    mul1 = st.where.get(prefix + '.mul1')
-    if mul1 is None or struct.unpack('<I', st.read(prefix + '.mul1'))[0] != MUL1:
-        raise SystemExit(f'{prefix}: not a mul1 quant (codebook multiplier {MUL1:#x}); only mul1 is taken')
+    k2 = check_matrix(st, prefix, k, n)
     tiles = k * n // 256
     body = to_bands(st.read(prefix + '.trellis'), k, n, k2) + st.read(prefix + '.suh') + st.read(prefix + '.svh')
     size = tiles * (16 * k2 + 2)
@@ -282,7 +322,8 @@ def reuse_find(directory, fn):
     return None
 
 
-RECIPE_KEYS = ('gguf', 'exl3', 'out', 'donor', 'donor_rates', 'donor_layers', 'promote', 'head', 'dense', 'mtp', 'split', 'reuse')
+RECIPE_KEYS = ('gguf', 'exl3', 'out', 'donor', 'donor_rates', 'donor_layers', 'promote', 'head', 'dense', 'mtp', 'split', 'reuse',
+               'engram')
 
 
 def load_recipe(a, path):
@@ -335,6 +376,8 @@ def recipe_of(a):
         r['split'] = a.split
     if a.reuse:
         r['reuse'] = ab(a.reuse)
+    if a.engram:
+        r['engram'] = ab(a.engram)
     return r
 
 
@@ -370,6 +413,40 @@ def rate_set(rates, what):
     return out
 
 
+def matrix_bytes(k, n, k2s):
+    return sum((k * n // 256) * (16 * k2 + 2) for k2 in k2s)
+
+
+def summary(mats, n_main, vram_gib=None):
+    """mats: (layer, which, k, n, K2 per expert) of every expert tensor.  Bits per weight, rates, the table by layer
+    and, given vram_gib, about how many experts that many GiB hold."""
+    hist, expert_bytes, weights, per_layer = {}, 0, 0, {}
+    for layer, which, k, n, k2s in mats:
+        if layer < n_main:
+            for k2 in k2s:
+                hist[k2] = hist.get(k2, 0) + 1
+            expert_bytes += matrix_bytes(k, n, k2s)
+            weights += k * n * len(k2s)
+        per_layer.setdefault(layer, {})[which] = k2s
+    if weights:
+        n_exp = len(next(iter(per_layer.values()))['gate'])
+        n_all = len([x for x in per_layer if x < n_main]) * n_exp
+        per = expert_bytes / n_all
+        print(f'experts (main layers) {expert_bytes * 8 / weights:.3f} bits per weight with suh / svh; an expert of a layer '
+              f'(gate + up + down) {per / 2**20:.2f} MiB on average, {2**30 / per:.0f} a GiB')
+        print('  matrices by rate: ' + ', '.join(f'{k2 / 2:g}: {hist[k2]}' for k2 in sorted(hist)))
+        if vram_gib:
+            fit = int(vram_gib * 2**30 / per)
+            print(f'  about {fit} experts in {vram_gib:g} GiB ({100 * min(fit, n_all) / n_all:.1f}% of the {n_all} main-layer '
+                  f'experts; the engine counts its own from the VRAM left after the dense weights and the KV cache)')
+    span = lambda xs: f'{min(xs) / 2:g}' if min(xs) == max(xs) else f'{min(xs) / 2:g}..{max(xs) / 2:g}'   # noqa: E731
+    for layer in sorted(per_layer):
+        d = per_layer[layer]
+        mean = sum(sum(d[w]) for w in d) / sum(len(d[w]) for w in d) / 2
+        print(f'  layer {layer:2d}{" (MTP)" if layer >= n_main else "      "} gate {span(d["gate"]):9s} up {span(d["up"]):9s} '
+              f'down {span(d["down"]):9s} mean {mean:.3f} bits')
+
+
 def report(g, a, plan, rates, n_main, promoted):
     """--dry-run: what the output would hold."""
     gib = lambda b: b / 2**30   # noqa: E731
@@ -389,32 +466,145 @@ def report(g, a, plan, rates, n_main, promoted):
     for k, (n, b) in kinds.items():
         print(f'  {k:20s} {n:5d} tensors {gib(b):8.2f} GiB')
     print(f'output  {gib(total):.2f} GiB of tensors ({len(plan)} tensors)')
-    hist, expert_bytes, weights, bits = {}, 0, 0, 0
-    per_layer = {}
-    for name, dims, ttype, size, src in plan:
-        if src[0] != 'exl3':
+    summary([(src[1], src[2], src[3], src[4], rates.get(name) or [ttype - TYPE_EXL3_BASE] * dims[2])
+             for name, dims, ttype, size, src in plan if src[0] == 'exl3'], n_main, a.vram_gib)
+
+
+def raw_u8s(g, key):
+    """A GGUF uint8 array KV (the reader skips long ones) as a list, or None."""
+    for k, vtype, raw, _ in g.kv:
+        if k == key and vtype == 9 and struct.unpack('<I', raw[:4])[0] == 0:
+            return list(raw[12:])
+    return None
+
+
+def model_files(path):
+    """A model's files: path, and the files its strata.split.files names, or its numbered shards."""
+    g = Gguf(path)
+    here = os.path.dirname(os.path.abspath(path))
+    names = g.get('strata.split.files')
+    if names:
+        return g, [os.path.join(here, n) for n in names]
+    n = g.get('split.count') or 1
+    m = re.match(r'^(.*)-00001-of-(\d{5})\.gguf$', path)
+    return g, [f'{m.group(1)}-{i:05d}-of-{m.group(2)}.gguf' for i in range(2, n + 1)] if n > 1 and m else []
+
+
+def show(path, vram_gib, save):
+    """--show: what a converted file holds, from the file."""
+    g, rest = model_files(path)
+    arch = g.get('general.architecture')
+    n_layer = g.get(f'{arch}.block_count') or 0
+    n_main = n_layer - (g.get(f'{arch}.nextn_predict_layers') or 0)
+    print(f'file    {path} ({arch}, {n_main} main layers)')
+    print(f'note    {g.get("strata.exl3.experts") or "(none: not made by this tool)"}')
+    recipe = g.get('strata.exl3.recipe')
+    print('recipe  ' + (json.dumps(json.loads(recipe), indent=2).replace('\n', '\n        ') if recipe else
+                        '(none recorded: made before recipes)'))
+    tensors = [(t, g) for t in g.tensors]
+    for f in rest:
+        if not os.path.exists(f):
+            print(f'  missing {f}')
             continue
-        layer, which, k, n = src[1:5]
-        k2s = rates.get(name) or [ttype - TYPE_EXL3_BASE] * dims[2]
-        if layer < n_main:
-            for k2 in k2s:
-                hist[k2] = hist.get(k2, 0) + 1
-            expert_bytes += size
-            weights += k * n * len(k2s)
-            bits += size * 8
-        per_layer.setdefault(layer, {})[which] = k2s
-    if weights:
-        n_exp = len(next(iter(per_layer.values()))['gate'])
-        per = expert_bytes / (len([l for l in per_layer if l < n_main]) * n_exp)
-        print(f'experts (main layers) {bits / weights:.3f} bits per weight with suh / svh; an expert of a layer '
-              f'(gate + up + down) {per / 2**20:.2f} MiB on average, {2**30 / per:.0f} a GiB')
-        print('  matrices by rate: ' + ', '.join(f'{k2 / 2:g}: {hist[k2]}' for k2 in sorted(hist)))
-    for layer in sorted(per_layer):
-        d = per_layer[layer]
-        span = lambda xs: f'{min(xs) / 2:g}' if min(xs) == max(xs) else f'{min(xs) / 2:g}..{max(xs) / 2:g}'   # noqa: E731
-        mean = sum(sum(d[w]) for w in d) / sum(len(d[w]) for w in d) / 2
-        print(f'  layer {layer:2d}{" (MTP)" if layer >= n_main else "      "} gate {span(d["gate"]):9s} up {span(d["up"]):9s} '
-              f'down {span(d["down"]):9s} mean {mean:.3f} bits')
+        o = Gguf(f)
+        print(f'  file {os.path.basename(f)} {o.size / 2**30:.2f} GiB, {len(o.tensors)} tensors')
+        tensors += [(t, o) for t in o.tensors]
+    mats, kinds = [], {}
+    for (name, dims, ttype, _), _ in tensors:
+        m = EXPERT.match(name)
+        exl3 = TYPE_EXL3_BASE < ttype <= TYPE_EXL3_BASE + 16
+        kind = 'EXL3 experts' if exl3 and m else 'EXL3 linears' if exl3 else 'GGUF types'
+        kinds[kind] = kinds.get(kind, 0) + 1
+        if exl3 and m:
+            mats.append((int(m.group(1)), m.group(2), dims[0], dims[1],
+                         raw_u8s(g, 'strata.exl3.rates.' + name) or [ttype - TYPE_EXL3_BASE] * dims[2]))
+    print('tensors ' + ', '.join(f'{k} {v}' for k, v in kinds.items()))
+    summary(mats, n_main, vram_gib)
+    if save:
+        if not recipe:
+            raise SystemExit(f'{path} records no recipe')
+        with open(save, 'w', encoding='utf-8') as f:
+            json.dump(json.loads(recipe), f, indent=2)
+            f.write('\n')
+        print(f'wrote {save}')
+
+
+def disk(dirs):
+    """--disk: the outputs in dirs, the bytes each holds, shares and would free."""
+    variants = []
+    for d in dirs:
+        for fn in sorted(os.listdir(d)):
+            path = os.path.join(d, fn)
+            if not fn.endswith('.gguf') or '.experts-L' in fn or re.search(r'-0000[2-9]-of-|-000[1-9]\d-of-', fn):
+                continue
+            g, rest = model_files(path)
+            if not (g.get('strata.exl3.recipe') or g.get('strata.exl3.experts')):
+                continue
+            variants.append((path, [path] + [f for f in rest if os.path.exists(f)]))
+    if not variants:
+        raise SystemExit('--disk: no file made by this tool in ' + ', '.join(dirs))
+    owners = {}   # inode -> the variants that name it
+    for path, files in variants:
+        for f in files:
+            st = os.stat(f)
+            owners.setdefault((st.st_dev, st.st_ino), set()).add(path)
+    seen = {}
+    print(f'{"holds":>9s} {"shared":>9s} {"frees":>9s}  output')
+    for path, files in variants:
+        held = shared = frees = 0
+        names = {}
+        for f in files:
+            st = os.stat(f)
+            names.setdefault((st.st_dev, st.st_ino), []).append(st)
+        for ino, sts in names.items():
+            size = sts[0].st_size
+            held += size
+            seen[ino] = size
+            if len(owners[ino]) > 1:
+                shared += size
+            if sts[0].st_nlink == len(sts):   # no name outside this output
+                frees += size
+        print(f'{held / 2**30:8.2f}G {shared / 2**30:8.2f}G {frees / 2**30:8.2f}G  {path}')
+    print(f'on disk for all of them: {sum(seen.values()) / 2**30:.2f} GiB ("frees": what removing that output alone gives back)')
+
+
+class Compare:
+    """A file opened at a tensor's bytes; write() checks the bytes given are the next ones there."""
+
+    def __init__(self, f, off, name):
+        self.f, self.name = f, name
+        f.seek(off)
+
+    def write(self, b):
+        if self.f.read(len(b)) != b:
+            raise SystemExit(f'--verify: {self.name} is not what the options make')
+
+
+def verify(a, plan, files, linked, out_dir, body_fn):
+    """--verify: every tensor of the output (all its files) against the bytes the options make."""
+    if not os.path.exists(a.out):
+        raise SystemExit(f'--verify: no {a.out}')
+    g, rest = model_files(a.out)
+    if a.split:
+        want = [fn for fn, _, _ in files] + [nm for _, nm in linked]
+        if g.get('strata.split.files') != want:
+            raise SystemExit(f'--verify: {a.out} names {g.get("strata.split.files")}, these options make {want}')
+    where = {t[0]: (t, g) for t in g.tensors}
+    for f in rest:
+        o = Gguf(f)
+        where.update({t[0]: (t, o) for t in o.tensors})
+    done = 0
+    for entry in plan:
+        name, dims, ttype, size, _ = entry
+        if name not in where:
+            raise SystemExit(f'--verify: the output has no {name}')
+        (_, odims, ottype, off), o = where[name]
+        if (odims, ottype) != (dims, ttype):
+            raise SystemExit(f'--verify: {name} is {odims} type {ottype}, these options make {dims} type {ttype}')
+        body_fn(Compare(o.f, o.data_start + off, name), entry)
+        done += size
+    print(f'verified {len(plan)} tensors, {done / 2**30:.2f} GiB: the output is what its options make')
+    return 0
 
 
 def main():
@@ -422,6 +612,11 @@ def main():
     ap.add_argument('--recipe', metavar='FILE', help='take the options from this JSON recipe (the command line wins)')
     ap.add_argument('--save-recipe', metavar='FILE', help='write the options in effect as a recipe')
     ap.add_argument('--dry-run', action='store_true', help='print what the output would hold and write nothing')
+    ap.add_argument('--verify', action='store_true', help='check the output against what its options make, write nothing')
+    ap.add_argument('--show', metavar='FILE', help='print what a converted file holds (with --save-recipe: write its recipe)')
+    ap.add_argument('--disk', nargs='+', metavar='DIR', help='print the outputs in these folders: bytes held, shared, freed')
+    ap.add_argument('--vram-gib', type=float, metavar='GIB', help='with --dry-run / --show: about how many experts that holds')
+    ap.add_argument('--engram', metavar='FILE', help='with --split: this per_layer_token_embd file in place of the source\'s')
     ap.add_argument('--split', type=int, metavar='N', help='write the experts as N files of consecutive layers (see above)')
     ap.add_argument('--reuse', metavar='DIR', help='with --split: link experts files of the same hash from DIR')
     ap.add_argument('--gguf', help='the GGUF (its first shard, for a split model)')
@@ -444,6 +639,10 @@ def main():
                     help='also the MTP layer\'s attention and shared expert linears from EXL3 (DIR\'s, else --exl3\'s; '
                          'a low-rate MTP layer can draft slower than a GGUF one)')
     a = ap.parse_args()
+    if a.show:
+        return show(a.show, a.vram_gib, a.save_recipe)
+    if a.disk:
+        return disk(a.disk)
     if a.recipe:
         load_recipe(a, a.recipe)
     missing = [f'--{k}' for k in ('gguf', 'exl3', 'out') if not getattr(a, k)]
@@ -453,6 +652,8 @@ def main():
         raise SystemExit('--split takes the number of experts files, 1 or more')
     if a.reuse and not a.split:
         raise SystemExit('--reuse goes with --split')
+    if a.engram and not a.split:
+        raise SystemExit('--engram goes with --split (the files are named by the first file, not numbered)')
     if (a.donor is None) != (a.donor_rates is None):
         raise SystemExit('--donor and --donor-rates go together')
     if a.donor_layers and not a.donor:
@@ -468,8 +669,10 @@ def main():
 
     g = Gguf(a.gguf)
     arch = g.get('general.architecture')
-    if arch != 'qwen4exp':
-        raise SystemExit(f'{a.gguf}: architecture {arch}, this tool takes qwen4exp')
+    if arch not in ARCHS:
+        raise SystemExit(f'{a.gguf}: architecture {arch}; this tool knows {", ".join(sorted(ARCHS))} (ARCHS)')
+    spec = ARCHS[arch]
+    dense_name = dense_re(spec)
     n_layer = g.get(f'{arch}.block_count')
     n_main = n_layer - (g.get(f'{arch}.nextn_predict_layers') or 0)
     for _, _, layers in rules:
@@ -482,6 +685,7 @@ def main():
         """The EXL3 model of the directory d ('' or None: --exl3's)."""
         d = os.path.realpath(d or a.exl3)
         if d not in dirs:
+            check_config(d, g, arch, spec, n_main)
             dirs[d] = SafeTensors(d)
         return dirs[d]
 
@@ -495,18 +699,20 @@ def main():
     promoted = [0, 0, 0, 0]   # donor expert matrices, all of them; K2 sums before and after
     for i, (name, dims, ttype, _) in enumerate(g.tensors):
         m = EXPERT.match(name)
-        d = DENSE.match(name)
+        d = dense_name.match(name)
         if d and (a.dense if int(d.group(1)) < n_main else a.mtp) is not None:
             layer, which = int(d.group(1)), d.group(2)
             sd = source(a.dense if layer < n_main else a.mtp)
-            pre = [f'{exl3_prefix(layer, n_main)}.{p}' for p in DENSE_PARTS[which]]
+            pre = [f'{exl3_prefix(spec, layer, n_main)}.{p}' for p in spec['dense'][which]]
             if layer >= n_main and not all(p + '.trellis' in sd.where for p in pre):
                 raise SystemExit(f'--mtp: the EXL3 model has no {", ".join(pre)} (a quant without its MTP layer\'s linears)')
             k, n = dims
             k2s = [sd.info(p + '.trellis')['shape'][2] // 8 for p in pre]
             ns = [sd.info(p + '.trellis')['shape'][1] * 16 for p in pre]
             if sum(ns) != n or any(sd.info(p + '.trellis')['shape'][0] * 16 != k for p in pre):
-                raise SystemExit(f'{name} {dims}: EXL3 parts {DENSE_PARTS[which]} of {ns} outputs at rates {k2s}')
+                raise SystemExit(f'{name} {dims}: EXL3 parts {spec["dense"][which]} of {ns} outputs at rates {k2s}')
+            for p, pn in zip(pre, ns):
+                check_matrix(sd, p, k, pn)
             # parts of their own rates (e.g. qkv and z): back to back at their sizes, the rates in a KV
             size = sum((k * pn // 256) * (16 * pk + 2) for pn, pk in zip(ns, k2s))
             plan.append((name, dims, TYPE_EXL3_BASE + max(k2s), size, ('dense', layer, which, k, ns, sd)))
@@ -518,10 +724,7 @@ def main():
         if a.head is not None and name == 'output.weight':   # --head: the output matrix from the quant's lm_head
             k, n = dims
             sh = source(a.head)
-            tr = sh.info('lm_head.trellis')['shape']
-            if tr[0] * 16 != k or tr[1] * 16 != n:
-                raise SystemExit(f'{name} {dims}: lm_head.trellis is {tr}')
-            k2 = tr[2] // 8
+            k2 = check_matrix(sh, spec['head'], k, n)
             plan.append((name, dims, TYPE_EXL3_BASE + k2, (k * n // 256) * (16 * k2 + 2), ('head', k, n, sh)))
             continue
         if m:
@@ -529,7 +732,8 @@ def main():
             k, n, ne = dims
             if ne != n_expert:
                 raise SystemExit(f'{name} is {dims}, expected {n_expert} experts')
-            rate = lambda s, e: s.info(f'{exl3_prefix(layer, n_main)}.mlp.experts.{e}.{which}_proj.trellis')['shape'][2] // 8
+            mat = lambda e: f'{exl3_prefix(spec, layer, n_main)}.mlp.experts.{e}.{which}_proj'   # noqa: E731
+            rate = lambda s, e: s.info(mat(e) + '.trellis')['shape'][2] // 8   # noqa: E731
             srcs, k2s = [], []
             for e in range(n_expert):
                 k2 = rate(st, e)
@@ -543,6 +747,7 @@ def main():
                     promoted[2] += own
                     promoted[0] += best is not st
                     promoted[3] += k2
+                check_matrix(best, mat(e), k, n, k2)   # whole, before anything is written
                 srcs.append(best)
                 k2s.append(k2)
             size = sum((k * n // 256) * (16 * k2 + 2) for k2 in k2s)
@@ -608,6 +813,17 @@ def main():
             for i in range(2, n_src + 1):
                 sp = f'{m.group(1)}-{i:05d}-of-{m.group(2)}.gguf'
                 linked.append((sp, os.path.basename(sp)))
+        if a.engram:   # the table's file in place of the source shard that holds it
+            table = 'per_layer_token_embd.weight'
+            at = [i for i, (sp, _) in enumerate(linked) if any(t[0] == table for t in Gguf(sp).tensors)]
+            if not at:
+                raise SystemExit(f'--engram: no other shard of {a.gguf} holds {table}')
+            want = next(t for t in Gguf(linked[at[0]][0]).tensors if t[0] == table)
+            e = Gguf(a.engram)
+            got = next((t for t in e.tensors if t[0] == table), None)
+            if got is None or got[1] != want[1] or len(e.tensors) != 1:
+                raise SystemExit(f'--engram: {a.engram} is not a {table} {want[1]} file of one tensor')
+            linked[at[0]] = (a.engram, os.path.basename(a.engram))
 
     if a.dry_run:
         report(g, a, plan, rates, n_main, promoted)
@@ -621,7 +837,17 @@ def main():
                 print(f'        {nm} (the source\'s, linked)')
         return 0
 
-    if any(p[4][0] in ('dense', 'head') for p in plan):
+    if not a.verify:   # the disk must hold what is written (an output written again keeps its old copy until the new one is whole)
+        need = sum(p[3] + align for p in plan if not (a.split and p[4][0] == 'exl3')) + (64 << 20)
+        need += sum(sum(p[3] + align for p in ents) for fn, ents, _ in files
+                    if not os.path.exists(os.path.join(out_dir, fn)) and not (a.reuse and reuse_find(a.reuse, fn)))
+        os.makedirs(out_dir, exist_ok=True)
+        free = shutil.disk_usage(out_dir).free
+        if need + (1 << 30) > free:
+            raise SystemExit(f'the output needs {need / 2**30:.2f} GiB and {out_dir} has {free / 2**30:.2f} GiB free '
+                             f'(1 GiB is kept spare): nothing written')
+
+    if spec['value_heads'] and any(p[4][0] == 'dense' for p in plan):
         inner, vsrc = v_heads(g, arch)
     else:
         inner, vsrc = None, None
@@ -630,9 +856,10 @@ def main():
         print(f'{n} of {total} main-layer expert matrices promoted from {" and ".join(r for r in [a.donor] + [x["donor"] for x in a.promote or []] if r)}: '
               f'average {before / total / 2:.3f} -> {after / total / 2:.3f} bits', flush=True)
 
-    def body(o, entry):
+    def body(o, entry, quiet=False):
         """One tensor's bytes into o."""
         name, dims, ttype, size, src = entry
+        say = (lambda *x, **k: None) if quiet else print   # noqa: E731
         if src[0] == 'copy':
             g.f.seek(g.data_start + src[1])
             left = size
@@ -641,12 +868,12 @@ def main():
                 o.write(chunk)
                 left -= len(chunk)
         elif src[0] == 'head':
-            blob, _ = dense_blob(src[3], 'lm_head', src[1], src[2])
+            blob, _ = dense_blob(src[3], spec['head'], src[1], src[2])
             o.write(blob)
-            print(f'{name}: EXL3 {(ttype - TYPE_EXL3_BASE) / 2} bits, {size / 2**20:.1f} MiB', flush=True)
+            say(f'{name}: EXL3 {(ttype - TYPE_EXL3_BASE) / 2} bits, {size / 2**20:.1f} MiB', flush=True)
         elif src[0] == 'dense':
             _, layer, which, k, ns, sd = src
-            pre = [f'{exl3_prefix(layer, n_main)}.{p}' for p in DENSE_PARTS[which]]
+            pre = [f'{exl3_prefix(spec, layer, n_main)}.{p}' for p in spec['dense'][which]]
             for p, n in zip(pre, ns):
                 out_src = in_src = None
                 if p.endswith('in_proj_qkv'):   # q and k as they are, then the value heads
@@ -659,16 +886,16 @@ def main():
                 blob, _ = dense_blob(sd, p, k, n, out_src, in_src)
                 o.write(blob)
             mix = f' (parts {[r / 2 for r in rates[name]]})' if name in rates else ''
-            print(f'{name}: EXL3 {(ttype - TYPE_EXL3_BASE) / 2} bits{mix}, {size / 2**20:.1f} MiB', flush=True)
+            say(f'{name}: EXL3 {(ttype - TYPE_EXL3_BASE) / 2} bits{mix}, {size / 2**20:.1f} MiB', flush=True)
         else:
             _, layer, which, k, n, srcs = src
             for e in range(n_expert):
-                blob, k2 = expert_blob(srcs[e], f'{exl3_prefix(layer, n_main)}.mlp.experts.{e}.{which}_proj', k, n)
+                blob, k2 = expert_blob(srcs[e], f'{exl3_prefix(spec, layer, n_main)}.mlp.experts.{e}.{which}_proj', k, n)
                 if k2 != (rates[name][e] if name in rates else ttype - TYPE_EXL3_BASE):
                     raise SystemExit(f'layer {layer} {which}: expert {e} at {k2 / 2} bits, not the planned rate')
                 o.write(blob)
             mix = f' (experts {min(rates[name]) / 2}..{max(rates[name]) / 2})' if name in rates else ''
-            print(f'{name}: EXL3 {(ttype - TYPE_EXL3_BASE) / 2} bits{mix}, {size / 2**20:.1f} MiB', flush=True)
+            say(f'{name}: EXL3 {(ttype - TYPE_EXL3_BASE) / 2} bits{mix}, {size / 2**20:.1f} MiB', flush=True)
 
     def emit(path, kvs, entries, pad_last=False):
         """A GGUF of the KVs kvs and the tensors entries, written beside path and moved over it when whole.  pad_last:
@@ -699,12 +926,14 @@ def main():
                 o.write(bytes(max(0, bound - (size + (-size) % align))))
         os.replace(tmp, path)
 
+    if a.verify:
+        return verify(a, plan, files, linked, out_dir, lambda o, e: body(o, e, quiet=True))
+
     if not a.split:
         emit(a.out, kv + tail, plan)
         print(f'wrote {a.out}: {len(plan)} tensors, {n_exl3} of them EXL3 experts, {n_dense} EXL3 dense')
         return 0
 
-    os.makedirs(out_dir, exist_ok=True)
     wrote = 0
     for fn, ents, key in files:
         path = os.path.join(out_dir, fn)
