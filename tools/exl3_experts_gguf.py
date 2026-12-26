@@ -31,6 +31,12 @@ those of the EXL3 directory given after it (e.g. --dense OTHER_QUANT).
 donor quant's (trellis, suh, svh) where the donor's rate is higher, e.g. a per-expert allocation's low-rate experts
 from a flat 4-bit quant.  The MTP layer's experts stay --exl3's.
 
+--recipe FILE takes the options from a JSON file (keys gguf, exl3, out, donor, donor_rates, head, dense, mtp; a
+path relative to the file's folder; head / dense / mtp true for --exl3's linears or a directory); an option given on
+the command line wins.  --save-recipe FILE writes the options in effect as such a file.  The output records them in
+strata.exl3.recipe.  --dry-run prints what the output would hold (sizes, rates per layer, bits per weight) and writes
+nothing.
+
 The output is the first shard only: the other shards of a split model (Qwen4's per_layer_token_embd) are the
 source's, unchanged - link them beside the output under the output's name pattern.  The EXL3 quant and the GGUF must
 be of the same model.  Only mul1 quants are taken.  Needs no third-party package.  Tests: test_exl3_experts_gguf.py.
@@ -240,13 +246,100 @@ def expert_blob(st, prefix, k, n):
     return body + bytes(size - len(body)), k2
 
 
+RECIPE_KEYS = ('gguf', 'exl3', 'out', 'donor', 'donor_rates', 'head', 'dense', 'mtp')
+
+
+def load_recipe(a, path):
+    """Fill a's options left unset from the recipe at path (paths relative to its folder)."""
+    with open(path, encoding='utf-8') as f:
+        r = json.load(f)
+    if not isinstance(r, dict) or set(r) - set(RECIPE_KEYS):
+        raise SystemExit(f'{path}: a recipe is a JSON object of {", ".join(RECIPE_KEYS)}; unknown: '
+                         f'{", ".join(sorted(set(r) - set(RECIPE_KEYS))) if isinstance(r, dict) else "not an object"}')
+    here = os.path.dirname(os.path.abspath(path))
+    at = lambda v: os.path.normpath(os.path.join(here, os.path.expanduser(v)))   # noqa: E731
+    for key in RECIPE_KEYS:
+        v = r.get(key)
+        if v is None or v is False or getattr(a, key) is not None:
+            continue
+        if key == 'donor_rates':
+            v = ','.join(str(float(x)) for x in v) if isinstance(v, list) else str(v)
+        elif key in ('head', 'dense', 'mtp'):
+            v = '' if v is True else at(v)
+        else:
+            v = at(v)
+        setattr(a, key, v)
+
+
+def recipe_of(a):
+    """The options in effect as a recipe (absolute paths)."""
+    ab = lambda v: os.path.abspath(v) if v else v   # noqa: E731
+    r = {'gguf': ab(a.gguf), 'exl3': ab(a.exl3), 'out': ab(a.out)}
+    if a.donor:
+        r['donor'] = ab(a.donor)
+        r['donor_rates'] = [float(x) for x in a.donor_rates.split(',') if x]
+    for key in ('head', 'dense', 'mtp'):
+        v = getattr(a, key)
+        if v is not None:
+            r[key] = True if v == '' else ab(v)
+    return r
+
+
+def report(g, a, plan, rates, n_main, promoted):
+    """--dry-run: what the output would hold."""
+    gib = lambda b: b / 2**30   # noqa: E731
+    kinds = {}
+    for name, dims, ttype, size, src in plan:
+        k = 'EXL3 experts' if src[0] == 'exl3' else 'EXL3 linears' if src[0] in ('dense', 'head') else 'kept from the GGUF'
+        n, b = kinds.get(k, (0, 0))
+        kinds[k] = (n + 1, b + size)
+    total = sum(p[3] for p in plan)
+    print(f'source  {a.gguf} ({g.get("general.architecture")}, {n_main} main layers, {gib(g.size):.2f} GiB)')
+    print(f'EXL3    {a.exl3}' + (f'; donor {a.donor}, rates {a.donor_rates} promoted' if a.donor else ''))
+    if a.donor:
+        n, t, before, after = promoted
+        print(f'        {n} of {t} main-layer expert matrices promoted: average {before / t / 2:.3f} -> {after / t / 2:.3f} bits')
+    for k, (n, b) in kinds.items():
+        print(f'  {k:20s} {n:5d} tensors {gib(b):8.2f} GiB')
+    print(f'output  {gib(total):.2f} GiB of tensors ({len(plan)} tensors)')
+    hist, expert_bytes, weights, bits = {}, 0, 0, 0
+    per_layer = {}
+    for name, dims, ttype, size, src in plan:
+        if src[0] != 'exl3':
+            continue
+        layer, which, k, n = src[1:5]
+        k2s = rates.get(name) or [ttype - TYPE_EXL3_BASE] * dims[2]
+        if layer < n_main:
+            for k2 in k2s:
+                hist[k2] = hist.get(k2, 0) + 1
+            expert_bytes += size
+            weights += k * n * len(k2s)
+            bits += size * 8
+        per_layer.setdefault(layer, {})[which] = k2s
+    if weights:
+        n_exp = len(next(iter(per_layer.values()))['gate'])
+        per = expert_bytes / (len([l for l in per_layer if l < n_main]) * n_exp)
+        print(f'experts (main layers) {bits / weights:.3f} bits per weight with suh / svh; an expert of a layer '
+              f'(gate + up + down) {per / 2**20:.2f} MiB on average, {2**30 / per:.0f} a GiB')
+        print('  matrices by rate: ' + ', '.join(f'{k2 / 2:g}: {hist[k2]}' for k2 in sorted(hist)))
+    for layer in sorted(per_layer):
+        d = per_layer[layer]
+        span = lambda xs: f'{min(xs) / 2:g}' if min(xs) == max(xs) else f'{min(xs) / 2:g}..{max(xs) / 2:g}'   # noqa: E731
+        mean = sum(sum(d[w]) for w in d) / sum(len(d[w]) for w in d) / 2
+        print(f'  layer {layer:2d}{" (MTP)" if layer >= n_main else "      "} gate {span(d["gate"]):9s} up {span(d["up"]):9s} '
+              f'down {span(d["down"]):9s} mean {mean:.3f} bits')
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    ap.add_argument('--gguf', required=True, help='the GGUF (its first shard, for a split model)')
-    ap.add_argument('--exl3', required=True,
+    ap.add_argument('--recipe', metavar='FILE', help='take the options from this JSON recipe (the command line wins)')
+    ap.add_argument('--save-recipe', metavar='FILE', help='write the options in effect as a recipe')
+    ap.add_argument('--dry-run', action='store_true', help='print what the output would hold and write nothing')
+    ap.add_argument('--gguf', help='the GGUF (its first shard, for a split model)')
+    ap.add_argument('--exl3',
                     help='the EXL3 model\'s directory (its .safetensors): the routed experts, and the parts below given no '
                          'directory of their own')
-    ap.add_argument('--out', required=True, help='the output GGUF')
+    ap.add_argument('--out', help='the output GGUF')
     ap.add_argument('--donor', metavar='DIR',
                     help='an EXL3 quant of the same model whose main layers\' expert matrices replace --exl3\'s where '
                          '--exl3\'s rate is one of --donor-rates and the donor\'s is higher (the MTP layer\'s stay)')
@@ -260,6 +353,11 @@ def main():
                     help='also the MTP layer\'s attention and shared expert linears from EXL3 (DIR\'s, else --exl3\'s; '
                          'a low-rate MTP layer can draft slower than a GGUF one)')
     a = ap.parse_args()
+    if a.recipe:
+        load_recipe(a, a.recipe)
+    missing = [f'--{k}' for k in ('gguf', 'exl3', 'out') if not getattr(a, k)]
+    if missing:
+        raise SystemExit(f'{", ".join(missing)} needed (on the command line or in --recipe)')
     if (a.donor is None) != (a.donor_rates is None):
         raise SystemExit('--donor and --donor-rates go together')
     promote = set()   # K2s of --exl3's expert matrices to take from the donor
@@ -356,9 +454,20 @@ def main():
     if n_exl3 != 3 * n_layer:
         raise SystemExit(f'found {n_exl3} expert tensors, expected {3 * n_layer} (gate, up, down of {n_layer} layers)')
 
+    if a.save_recipe:
+        with open(a.save_recipe, 'w', encoding='utf-8') as f:
+            json.dump(recipe_of(a), f, indent=2)
+            f.write('\n')
+        print(f'wrote {a.save_recipe}')
+    if a.dry_run:
+        report(g, a, plan, rates, n_main, promoted)
+        return 0
+
     align = g.align
-    kv = [e for e in g.kv if e[0] not in ('strata.exl3.experts', 'strata.exl3.layout') and
+    kv = [e for e in g.kv if e[0] not in ('strata.exl3.experts', 'strata.exl3.layout', 'strata.exl3.recipe') and
           not e[0].startswith(('strata.exl3.parts.', 'strata.exl3.rates.'))]
+    rb = json.dumps(recipe_of(a), sort_keys=True).encode()
+    kv.append(('strata.exl3.recipe', 8, struct.pack('<Q', len(rb)) + rb, rb.decode()))
     for name, ns in parts.items():   # GGUF array (9) of uint32 (4)
         kv.append(('strata.exl3.parts.' + name, 9, struct.pack('<IQ', 4, len(ns)) + struct.pack(f'<{len(ns)}I', *ns), ns))
     for name, k2s in rates.items():   # GGUF array (9) of uint8 (0): K2 per expert (a dense tensor's: per part), the type the widest

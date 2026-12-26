@@ -266,5 +266,55 @@ class ConverterTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.out))
 
 
+    def recipe(self, name, **r):
+        path = os.path.join(self.tmp.name, name)
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(r, f)
+        return path
+
+    def run_bare(self, *flags, ok=True):
+        p = subprocess.run([sys.executable, TOOL, *flags], capture_output=True, text=True)
+        self.assertEqual(p.returncode == 0, ok, p.stdout + p.stderr)
+        return p
+
+    def test_recipe(self):
+        # paths relative to the recipe's folder, dense true = --exl3's; the output is --dense --head's and records it
+        rel = lambda p: os.path.relpath(p, self.tmp.name)   # noqa: E731
+        path = self.recipe('r.json', gguf=rel(self.gguf), exl3=rel(self.exl3), out=rel(self.out), dense=True, head=True)
+        self.run_bare('--recipe', path)
+        g = self.open(self.out)
+        self.experts(g)
+        self.check_exl3(g, 'output.weight', [ref_blob(self.x.mats['lm_head'])], [16])
+        rec = json.loads(g.get('strata.exl3.recipe'))
+        self.assertEqual(rec, {'gguf': os.path.abspath(self.gguf), 'exl3': os.path.abspath(self.exl3),
+                               'out': os.path.abspath(self.out), 'dense': True, 'head': True})
+        # the command line wins; --save-recipe writes the options in effect, and reading it back builds the same file
+        other = os.path.join(self.tmp.name, 'other.gguf')
+        saved = os.path.join(self.tmp.name, 'saved.json')
+        self.run_bare('--recipe', path, '--out', other, '--save-recipe', saved)
+        with open(saved, encoding='utf-8') as f:
+            self.assertEqual(json.load(f)['out'], os.path.abspath(other))
+        os.remove(other)
+        self.run_bare('--recipe', saved)
+        a, b = self.open(self.out), self.open(other)
+        self.assertEqual(a.tensors, b.tensors)
+        self.assertEqual(a.read(0, a.size - a.data_start), b.read(0, b.size - b.data_start))
+
+    def test_recipe_refused(self):
+        p = self.run_bare('--recipe', self.recipe('bad.json', gguf=self.gguf, exl3=self.exl3, out=self.out, dens=True), ok=False)
+        self.assertIn('unknown: dens', p.stderr)
+        p = self.run_bare('--recipe', self.recipe('short.json', gguf=self.gguf), ok=False)
+        self.assertIn('--exl3, --out needed', p.stderr)
+
+    def test_dry_run(self):
+        p = self.run_tool('--dry-run', '--dense')
+        self.assertFalse(os.path.exists(self.out))
+        self.assertIn('EXL3 experts', p.stdout)
+        self.assertIn('EXL3 linears', p.stdout)
+        self.assertIn('layer  0       gate 2..3      up 4         down 5', p.stdout)
+        self.assertIn('layer  1 (MTP) gate 2.5..3.5', p.stdout)
+        self.assertIn('matrices by rate: 2: 1, 3: 1, 4: 2, 5: 2', p.stdout)
+
+
 if __name__ == '__main__':
     unittest.main()
