@@ -373,6 +373,19 @@ public:
                 files_.push_back(std::make_unique<GgufFile>(p));
                 paths_.push_back(p);
             }
+        } else if (const MetaValue* list = files_[0]->get("strata.split.files")) {
+            // tools/exl3_experts_gguf.py --split: the first file names the others, plain names in its folder
+            // (shared files keep the split.* keys of the model they came from, so those are not read).
+            if (list->type != MetaType::ARRAY || list->elem != MetaType::STRING || list->items.size() != list->count)
+                throw std::runtime_error(path + ": strata.split.files is not a short list of file names");
+            const size_t slash = path.find_last_of("/\\");
+            const std::string dir = slash == std::string::npos ? std::string() : path.substr(0, slash + 1);
+            for (const MetaValue& name : list->items) {
+                if (name.s.empty() || name.s == "." || name.s == ".." || name.s.find_first_of("/\\") != std::string::npos)
+                    throw std::runtime_error(path + ": strata.split.files names \"" + name.s + "\", not a file beside it");
+                files_.push_back(std::make_unique<GgufFile>(dir + name.s));
+                paths_.push_back(dir + name.s);
+            }
         } else {
             const MetaValue* no = files_[0]->get("split.no");
             const MetaValue* count = files_[0]->get("split.count");
