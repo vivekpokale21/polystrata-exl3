@@ -113,6 +113,7 @@ class ConverterTest(unittest.TestCase):
                          ('blk.0.ssm_out.weight', [INNER, EMBD], Q8_0),
                          ('blk.1.attn_q.weight', [EMBD, 512], Q8_0), ('output.weight', [EMBD, 1024], Q8_0)]
         write_gguf(self.gguf, kvs, self.tensors)
+        self.kvs = kvs
         x = self.x = Exl3Dir(rng)
         for il, pre in ((0, 'model.language_model.layers.0'), (1, 'mtp.layers.0')):
             for e in range(N_EXPERT):
@@ -242,6 +243,12 @@ class ConverterTest(unittest.TestCase):
         self.assertIn('1 of 6 main-layer expert matrices promoted', p.stdout)
         self.assertIn('promoted from donor', g.get('strata.exl3.experts'))
         self.run_tool('--donor', path, ok=False)   # without --donor-rates
+        # --donor-layers: layer 0 is the only main layer here, so 0 is the same as all; the MTP layer is refused
+        self.run_tool('--donor', path, '--donor-rates', '2.0,5.0', '--donor-layers', '0')
+        self.check_exl3(self.open(self.out), 'blk.0.ffn_gate_exps.weight', [ref_blob(m) for m in gate], [8, 6])
+        self.assertIn('--donor-layers', self.run_tool('--donor', path, '--donor-rates', '2.0', '--donor-layers', '1', ok=False).stderr)
+        self.assertIn('--donor-layers', self.run_tool('--donor-layers', '0', ok=False).stderr)
+        self.assertIn('not a layer', self.run_tool('--donor', path, '--donor-rates', '2.0', '--donor-layers', '3-1', ok=False).stderr)
 
     def test_dense_other_dir(self):
         # --dense DIR: the linears from DIR, the experts and the head from --exl3
@@ -314,6 +321,90 @@ class ConverterTest(unittest.TestCase):
         self.assertIn('layer  0       gate 2..3      up 4         down 5', p.stdout)
         self.assertIn('layer  1 (MTP) gate 2.5..3.5', p.stdout)
         self.assertIn('matrices by rate: 2: 1, 3: 1, 4: 2, 5: 2', p.stdout)
+
+
+    def split_files(self, out):
+        g = self.open(out)
+        names = next(v for k, _, _, v in g.kv if k == 'strata.split.files')
+        return g, names
+
+    def test_split(self):
+        # a source of two shards: the experts in two files (a layer each), the second shard linked; the first file has
+        # every other tensor, the KVs without the source's split keys, and names the files
+        d = self.tmp.name
+        src1, src2 = os.path.join(d, 'src-00001-of-00002.gguf'), os.path.join(d, 'src-00002-of-00002.gguf')
+        split = [('split.no', 2, struct.pack('<H', 0)), ('split.count', 2, struct.pack('<H', 2))]
+        write_gguf(src1, self.kvs + split, self.tensors)
+        write_gguf(src2, [('split.no', 2, struct.pack('<H', 1)), ('split.count', 2, struct.pack('<H', 2))],
+                   [('per_layer_token_embd.weight', [8, 8], 8)])
+        outdir = os.path.join(d, 'o')
+        out = os.path.join(outdir, 'm.gguf')
+        p = self.run_bare('--gguf', src1, '--exl3', self.exl3, '--out', out, '--split', '2', '--dense')
+        g, names = self.split_files(out)
+        self.assertEqual(len(names), 3)
+        self.assertRegex(names[0], r'^m\.experts-L00-L00\.[0-9a-f]{12}\.gguf$')
+        self.assertRegex(names[1], r'^m\.experts-L01-L01\.[0-9a-f]{12}\.gguf$')
+        self.assertEqual(names[2], 'src-00002-of-00002.gguf')
+        self.assertTrue(os.path.samefile(os.path.join(outdir, names[2]), src2))
+        self.assertIsNone(g.get('split.count'))
+        self.assertFalse(any('_exps' in t[0] for t in g.tensors))
+        self.assertIn('blk.0.attn_qkv_gate.weight', [t[0] for t in g.tensors])
+        for i, pre in ((0, 'model.language_model.layers.0'), (1, 'mtp.layers.0')):
+            e = self.open(os.path.join(outdir, names[i]))
+            self.assertEqual(e.get('strata.exl3.key'), names[i].split('.')[-2])
+            for which in ('gate', 'up', 'down'):
+                mats = [self.x.mats[f'{pre}.mlp.experts.{x}.{which}_proj'] for x in range(N_EXPERT)]
+                _, off = self.tensor(e, f'blk.{i}.ffn_{which}_exps.weight')
+                want = b''.join(ref_blob(m) for m in mats)
+                self.assertEqual(e.read(off, len(want)), want)
+        rates = next((r for k, _, r, _ in g.kv if k == 'strata.exl3.rates.blk.0.ffn_gate_exps.weight'), None)
+        self.assertIsNotNone(rates)   # per-expert rates stay in the first file, where the engine reads KVs
+        # a rebuild of the same: both experts files kept (the same files)
+        before = [os.stat(os.path.join(outdir, n)).st_ino for n in names[:2]]
+        p = self.run_bare('--gguf', src1, '--exl3', self.exl3, '--out', out, '--split', '2', '--dense')
+        self.assertEqual(p.stdout.count('kept m.experts'), 2)
+        self.assertEqual([os.stat(os.path.join(outdir, n)).st_ino for n in names[:2]], before)
+        # a donor change in layer 0 only: layer 0's file written anew and the old one removed, layer 1's kept
+        dn, dpath = self.donor_dir('donor', {f'model.language_model.layers.0.mlp.experts.{x}.{w}_proj':
+                                             (FF if w == 'down' else EMBD, EMBD if w == 'down' else FF, 8)
+                                             for x in range(N_EXPERT) for w in ('gate', 'up', 'down')})
+        p = self.run_bare('--gguf', src1, '--exl3', self.exl3, '--out', out, '--split', '2', '--dense',
+                          '--donor', dpath, '--donor-rates', '2.0')
+        _, names2 = self.split_files(out)
+        self.assertNotEqual(names2[0], names[0])
+        self.assertEqual(names2[1], names[1])
+        self.assertIn(f'removed {names[0]}', p.stdout)
+        self.assertFalse(os.path.exists(os.path.join(outdir, names[0])))
+        self.assertIn(f'kept {names[1]}', p.stdout)
+        # --reuse: another output's files of the same hash are linked, not written
+        out2 = os.path.join(d, 'o2', 'v.gguf')
+        p = self.run_bare('--gguf', src1, '--exl3', self.exl3, '--out', out2, '--split', '2', '--dense', '--reuse', outdir)
+        _, names3 = self.split_files(out2)
+        self.assertEqual(names3[1], 'v' + names[1][1:])
+        self.assertTrue(os.path.samefile(os.path.join(d, 'o2', names3[1]), os.path.join(outdir, names[1])))
+        self.assertIn('linked v.experts-L01-L01', p.stdout)
+        self.assertIn('wrote v.experts-L00-L00', p.stdout)   # layer 0 at the --exl3 rates is in no folder any more
+        # the split output holds the same tensor bytes as the one-file output
+        self.run_bare('--gguf', src1, '--exl3', self.exl3, '--out', self.out, '--dense')
+        whole = self.open(self.out)
+        for name in [t[0] for t in whole.tensors]:
+            (_, dims, ttype, _), off = self.tensor(whole, name)
+            f = next(os.path.join(d, 'o2', n) for n in ['v.gguf'] + names3[:2]
+                     if any(t[0] == name for t in self.open(os.path.join(d, 'o2', n)).tensors))
+            h = self.open(f)
+            (_, hdims, httype, _), hoff = self.tensor(h, name)
+            i = next(i for i, t in enumerate(whole.tensors) if t[0] == name)
+            self.assertEqual((dims, ttype), (hdims, httype), name)
+            n = whole.tensor_bytes(i)[1] if i + 1 < len(whole.tensors) else PLACEHOLDER
+            n = min(n, h.size - h.data_start - hoff)
+            self.assertEqual(whole.read(off, n), h.read(hoff, n), name)
+
+    def test_split_dry_run(self):
+        p = self.run_tool('--dry-run', '--split', '2')
+        self.assertIn('out.experts-L00-L00.', p.stdout)
+        self.assertIn('written)', p.stdout)
+        self.assertFalse(os.path.exists(self.out))
+        self.run_tool('--reuse', self.tmp.name, ok=False)   # --reuse without --split
 
 
 if __name__ == '__main__':
