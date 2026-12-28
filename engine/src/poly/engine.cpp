@@ -14764,6 +14764,7 @@ void Engine::widen_stage(bool two_layers, size_t max_wide_bytes) {
         dxgi_reclaim_.note_alloc(claimed);
     }
     const size_t prev_stage = stage_map_.mapped;
+    size_t before_wide = prev_stage;   // what the map below starts from
     stage_lent_ = true;   // narrow_stage() gives back what was cut even if the map below fails
     try {
         if (was_decode_lent && stage_map_.mapped < narrow_mapped) {
@@ -14772,11 +14773,23 @@ void Engine::widen_stage(bool two_layers, size_t max_wide_bytes) {
             stage_bytes_ = stage_narrow_;
             stage_decode_lent_ = false;
         }
+        before_wide = stage_map_.mapped;
         vmm_map(stage_map_, wide + 256 + kTail, read_piece(), "the expert staging buffer");
     } catch (const std::runtime_error&) {
-        // STRATA_POLY_STAGE_NEXT's two layers did not fit (a frozen cache gives none back): one layer, as without it
+        // A map that runs out keeps the pieces it got: give them back, or they hold the VRAM the read leaves free for
+        // everything else (Flash-Next with a drafter: 280 MiB over one layer kept, 2 MiB left, cuBLAS status 14).
+        if (stage_map_.mapped > before_wide) vmm_unmap(stage_map_, before_wide);
+        // STRATA_POLY_STAGE_NEXT's two layers did not fit (a frozen cache gives none back): one layer, as without it,
+        // where it leaves the read its free quarter
         bool one = false;
-        if (!stage_decode_lent_ && stage_wide1_ > stage_narrow_ && stage_wide1_ < wide) {
+        size_t free1 = 0, total1 = 0;
+        if (cudaMemGetInfo(&free1, &total1) != cudaSuccess) (void) cudaGetLastError();
+        free1 = wddm_clamp_free_bytes(free1);
+        if (vram_physical_) free1 = sizing_free_bytes(free1);
+        if (pool_on_) free1 = vpool_bytes();
+        const size_t want1 = up_to(stage_wide1_ + 256 + kTail, unit);
+        const size_t need1 = want1 > stage_map_.mapped ? want1 - stage_map_.mapped : 0;
+        if (!stage_decode_lent_ && stage_wide1_ > stage_narrow_ && stage_wide1_ < wide && free1 >= need1 + quarter) {
             try {
                 vmm_map(stage_map_, stage_wide1_ + 256 + kTail, read_piece(), "the expert staging buffer");
                 wide = stage_wide1_;
