@@ -4854,8 +4854,13 @@ int kernels_ptx() {
 bool tensor_cores() { return kernels_ptx() >= 75; }
 
 void blas_ck(cublasStatus_t s, const char* what) {
-    if (s != CUBLAS_STATUS_SUCCESS)
-        throw std::runtime_error(std::string(what) + ": cuBLAS status " + std::to_string((int) s));
+    if (s != CUBLAS_STATUS_SUCCESS) {
+        // status 14 is most often a lazy kernel load or allocation with the card full: say how full it was
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
+        throw std::runtime_error(std::string(what) + ": cuBLAS status " + std::to_string((int) s) + " (" +
+                                 std::to_string(free_b >> 20) + " MiB of VRAM free)");
+    }
 }
 
 }  // namespace
