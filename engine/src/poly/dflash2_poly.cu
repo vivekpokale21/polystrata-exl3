@@ -6675,6 +6675,28 @@ bool DFlash2Drafter::warm_commit(std::string& err) {
     if (impl_->gemm_tc && kMaxRows >= 2) {
         if (!run_throwaway(2)) return false;
     }
+    // A prompt's context batches (more than kMaxRows rows) take their scratch and load their kernels on first use,
+    // in the middle of a prompt read, when the read has lent the VRAM reserve out and a model with wide layers can
+    // leave nothing (a cuBLAS call then fails with status 14).  Take both here, before the expert cache is sized:
+    // one full batch and one short one.
+    {
+        const size_t tap_n = impl_->cfg.tap_layers.size() * (size_t) impl_->cfg.hidden_size;
+        const int64_t rows = Impl::CtxBatch::kB + kMaxRows + 1;
+        float* zero_taps = nullptr;
+        if (cudaMalloc((void**) &zero_taps, (size_t) rows * tap_n * sizeof(float)) != cudaSuccess) {
+            err = std::string("dflash2_poly: warm_commit batch taps: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        bool ok = cudaMemsetAsync(zero_taps, 0, (size_t) rows * tap_n * sizeof(float), impl_->cs) == cudaSuccess;
+        if (!ok) err = std::string("dflash2_poly: warm_commit batch zero: ") + cudaGetErrorString(cudaGetLastError());
+        if (ok) ok = impl_->ensure_ctx_batch();
+        if (ok) ok = context(zero_taps, rows, 0, err);
+        cudaFree(zero_taps);
+        if (!ok) {
+            if (err.empty()) err = "dflash2_poly: warm_commit batch scratch allocation failed";
+            return false;
+        }
+    }
     reset();
     return true;
 }
