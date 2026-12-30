@@ -5,7 +5,8 @@ NVIDIA cards (CUDA), Linux and Windows · experts streamed between VRAM and RAM 
 
 This is a fork of [PolyStrata](https://github.com/simplexai-labs/PolyStrata). It teaches PolyStrata's own engine,
 strata-poly, to run EXL3 (exllamav3 trellis) weights: the routed experts, the dense layers and the output head. It
-also adds a converter that puts an EXL3 quant into a GGUF the engine opens, without quantizing anything again.
+also adds a converter that turns an EXL3 quant into a GGUF the engine opens, from the quant alone and without
+quantizing anything again.
 
 The point is the size-for-quality trade of EXL3 on a small card. A Qwen4-35B-A3B built from EXL3 experts is a few GB
 smaller than a GGUF of similar quality, so more of its experts fit in VRAM and fewer are read from RAM for each token.
@@ -15,25 +16,23 @@ On an 8 GB laptop that means faster prompts and faster writing.
 
 Two pairs, each an EXL3 build against the unsloth GGUF closest to it in quality:
 
-- **KFC-3.65bpw** is spiritbuun's EXL3-KFC 3.50 bpw quant as it comes, with its own EXL3 dense layers and unsloth's
-  UD-IQ4_XS for the rest. It is set against **UD-IQ4_XS** (4.57 bpw).
+- **KFC-3.65bpw** is spiritbuun's EXL3-KFC 3.50 bpw quant as it comes. It is set against **UD-IQ4_XS** (4.57 bpw).
 - **KFC-4.28bpw** is the model the [guide](tools/exl3_experts_gguf.md) builds, made to be the closest EXL3 match to
   **UD-Q4_K_XL** (v3.5, about 5.59 bpw). It is KFC 3.50 with every expert KFC keeps at 2 to 3.5 bits taken from
-  Mia-AiLab's 4-bit EXL3 quant instead (KFC's 4 and 5-bit experts stay), KFC's EXL3 dense layers, and unsloth's
-  UD-Q4_K_S for the rest. Experts average 4.09 bits.
+  Mia-AiLab's 4-bit EXL3 quant instead (KFC's 4 and 5-bit experts stay). Experts average 4.09 bits.
 
-Neither is a download: both are made from the published quants above with this repo's converter, without
-quantizing anything again ([guide](tools/exl3_experts_gguf.md)).
+Neither is a download: both are made from the published EXL3 quants above with this repo's converter, without
+quantizing anything again and without any GGUF ([guide](tools/exl3_experts_gguf.md)).
 
 RTX 4060 Laptop GPU (8 GB), Ryzen 9 7940HS (CPU at 40 W), 32 GB RAM, Linux. One request at a time through the server,
-temperature 0, reasoning off, 256 tokens written, no drafter, the Q8_0 n-gram table for all four. PP is prompt
-reading, TG is writing, both in tokens/s.
+temperature 0, reasoning off, 256 tokens written, no drafter. The GGUFs run with the Q8_0 n-gram table, the KFC
+builds with their own 8-bit EXL3 one. PP is prompt reading, TG is writing, both in tokens/s.
 
 | model | GB | KL (all) |
 |---|---:|---:|
-| KFC-3.65bpw (EXL3) | 16.4 | 0.0452 |
+| KFC-3.65bpw (EXL3) | 17.5 | 0.0429 |
 | UD-IQ4_XS (GGUF) | 20.5 | 0.0467 |
-| KFC-4.28bpw (EXL3) | 19.2 | 0.0365 |
+| KFC-4.28bpw (EXL3) | 20.4 | 0.0345 |
 | UD-Q4_K_XL v3.5 (GGUF) | 25.1 | 0.0320 |
 
 GB counts the files without the n-gram table, which all four read from RAM or disk.
@@ -42,30 +41,30 @@ UD-IQ4_XS against KFC-3.65bpw:
 
 | context | PP IQ4_XS / KFC | PP lift | TG IQ4_XS / KFC | TG lift |
 |---|---:|---:|---:|---:|
-| 2K | 1307 / 1777 | +36% | 64.8 / 70.5 | +9% |
-| 8K | 1825 / 2697 | +48% | 64.5 / 68.3 | +6% |
-| 32K | 2273 / 2888 | +27% | 61.0 / 66.7 | +9% |
-| 64K | 2344 / 2959 | +26% | 60.6 / 65.1 | +7% |
-| 128K | 2203 / 2731 | +24% | 57.4 / 63.5 | +11% |
+| 2K | 1374 / 1836 | +34% | 61.8 / 66.4 | +7% |
+| 8K | 1821 / 2652 | +46% | 62.8 / 66.2 | +5% |
+| 32K | 2267 / 2887 | +27% | 62.3 / 63.6 | +2% |
+| 64K | 2337 / 2956 | +26% | 59.2 / 62.4 | +5% |
+| 128K | 2186 / 2694 | +23% | 57.3 / 60.6 | +6% |
 
 UD-Q4_K_XL v3.5 against KFC-4.28bpw:
 
 | context | PP Q4_K_XL / KFC | PP lift | TG Q4_K_XL / KFC | TG lift |
 |---|---:|---:|---:|---:|
-| 2K | 1045 / 1496 | +43% | 53.0 / 68.1 | +28% |
-| 8K | 1688 / 2678 | +59% | 51.5 / 66.8 | +30% |
-| 32K | 2188 / 2932 | +34% | 48.7 / 63.4 | +30% |
-| 64K | 2019 / 3007 | +49% | 48.8 / 61.2 | +25% |
-| 128K | 2146 / 2757 | +28% | 47.7 / 60.4 | +27% |
+| 2K | 1049 / 1570 | +50% | 52.1 / 63.8 | +22% |
+| 8K | 1683 / 2663 | +58% | 52.8 / 64.2 | +22% |
+| 32K | 2201 / 2910 | +32% | 49.4 / 61.4 | +24% |
+| 64K | 2199 / 2995 | +36% | 47.6 / 58.9 | +24% |
+| 128K | 2141 / 2730 | +28% | 46.5 / 58.2 | +25% |
 
 Quality, as KL divergence to the BF16 model (top-1024 tokens, 32 texts each of wikitext, C4, math and code; lower is
 closer):
 
 | model | wikitext | C4 | math | code | all | same top token |
 |---|---:|---:|---:|---:|---:|---:|
-| KFC-3.65bpw | 0.0518 | 0.0373 | 0.0529 | 0.0405 | 0.0452 | 92.52% |
+| KFC-3.65bpw | 0.0487 | 0.0348 | 0.0506 | 0.0396 | 0.0429 | 92.65% |
 | UD-IQ4_XS | 0.0619 | 0.0390 | 0.0461 | 0.0323 | 0.0467 | 92.12% |
-| KFC-4.28bpw | 0.0453 | 0.0314 | 0.0374 | 0.0284 | 0.0365 | 92.98% |
+| KFC-4.28bpw | 0.0432 | 0.0286 | 0.0369 | 0.0263 | 0.0345 | 93.45% |
 | UD-Q4_K_XL v3.5 | 0.0412 | 0.0274 | 0.0326 | 0.0223 | 0.0320 | 93.48% |
 
 ## What was built
@@ -85,6 +84,8 @@ closer):
 **Engine** (`engine/src/poly/`)
 
 - A loader for per-expert EXL3 rates, with EXL3 dense layers and output head.
+- The EXL3 n-gram table read as it is stored, and the EXL3 sparse-attention indexer decoded at load.
+- The checkpoint's BF16 Hyper-Connection matrices quantized to Q8_0 at load (`STRATA_POLY_HC_Q8=0` keeps them BF16).
 - A BF16 residual stream for EXL3 models.
 - Prompt reading tuned for EXL3: two layers of expert staging, read groups, the residual kept on the card between
   packs, and the n-gram table's rows read ahead.
@@ -98,8 +99,8 @@ closer):
 
 **Converter** ([`tools/exl3_experts_gguf.py`](tools/exl3_experts_gguf.md))
 
-- Takes a GGUF of the model plus one or more EXL3 quants, and writes a GGUF whose experts (and, if asked, dense
-  layers, head and MTP layer) are the quants' own bytes.
+- Takes one EXL3 quant and writes a GGUF strata-poly runs: the linears are the quant's own bytes, the rest the
+  checkpoint's own values. It can also put a quant's experts into an existing GGUF of the model.
 - Promotion: experts from a second, higher-rate quant where the first is at given rates, by layer if wanted.
 - JSON recipes; the output records its recipe.
 - Split output: the experts in a few files by layer, named by a hash of what is in them, so a rebuild writes only what
@@ -110,8 +111,8 @@ closer):
 ## Getting started
 
 [`tools/exl3_experts_gguf.md`](tools/exl3_experts_gguf.md) goes from the downloads to a running model: the sources
-(unsloth's UD-Q4_K_S, spiritbuun's EXL3-KFC 3.50 bpw, Mia-AiLab's 4-bit EXL3 as the promotion donor, the Q8_0 n-gram
-table, the RadixArk DFlash2 drafter), the build, one converter command for KFC-4.28bpw and the engine flags.
+(spiritbuun's EXL3-KFC 3.50 bpw, Mia-AiLab's 4-bit EXL3 as the promotion donor, the RadixArk DFlash2 drafter), the
+build, one converter command for KFC-4.28bpw and the engine flags.
 
 Building the engine:
 
