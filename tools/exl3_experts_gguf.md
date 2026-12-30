@@ -1,23 +1,25 @@
-# exl3_experts_gguf.py: EXL3 quants into a Qwen4 GGUF
+# exl3_experts_gguf.py: a Qwen4 EXL3 quant into a GGUF
 
-`tools/exl3_experts_gguf.py` takes a GGUF of the model and one or more EXL3 (exllamav3) quants of the same model, and
-writes a GGUF whose routed experts (and, if asked, its other linears) are the EXL3 quants' own bytes. strata-poly runs
-the EXL3 tensors with its own kernels. Nothing is quantized again: the output's EXL3 tensors are the quants' trellis,
-suh and svh, reordered for the kernels. It needs Python 3 and no other package.
+`tools/exl3_experts_gguf.py` makes a GGUF that strata-poly runs from one EXL3 (exllamav3) quant of Qwen4 alone. Its
+routed experts and other linears are the quant's own bytes, reordered for strata-poly's kernels. Nothing is quantized
+again. The rest of the model (token table, norms, router, Hyper-Connection matrices, n-gram table) is the
+checkpoint's own values, laid out as llama.cpp's converter lays them out. It needs Python 3 and no other package.
+
+It can also put an EXL3 quant's experts into an existing GGUF of the same model (`--gguf`, below).
 
 ## Qwen4-35B-A3B from start to finish
 
-KFC-4.28bpw, the model this was made for: spiritbuun's EXL3-KFC 3.50 bpw quant, with every expert KFC keeps at 2 to
-3.5 bits taken from Mia-AiLab's flat 4-bit EXL3 quant instead (KFC's 4 and 5-bit experts stay), KFC's own EXL3 dense
-linears, and unsloth's UD-Q4_K_S for the rest. 19.2 GB, 4.28 bits a weight (experts 4.09). It needs:
+KFC-4.28bpw: spiritbuun's EXL3-KFC 3.50 bpw quant, with every expert KFC keeps at 2 to 3.5 bits taken from
+Mia-AiLab's flat 4-bit EXL3 quant instead (KFC's 4 and 5-bit experts stay). It needs:
 
 | what | where |
 |---|---|
-| base GGUF, both files | `unsloth/Qwen4-35B-A3B-GGUF`, `UD-Q4_K_S/` |
-| EXL3 quant | `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.50bpw` |
+| EXL3 quant, every file | `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.50bpw` |
 | donor (4-bit experts) | `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB` |
-| n-gram table, Q8_0 (optional) | `unsloth/Qwen4-35B-A3B-GGUF`, `Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf` |
 | drafter (optional) | `RadixArk/Qwen4-35B-A3B-Dflash2` |
+
+The EXL3 quant's folder must hold its tokenizer files and `ngram_embedding.safetensors` (the n-gram table, 20.8 GB)
+beside the model files. From the donor only the `.safetensors` and `config.json` are read.
 
 Build the engine (CUDA, Linux or Windows):
 
@@ -29,14 +31,14 @@ cmake --build build --target strata-poly -j8
 Convert (a few minutes):
 
 ```
-python tools/exl3_experts_gguf.py --gguf UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf \
-    --exl3 Qwen4-35B-A3B-EXL3-KFC-3.50bpw --donor Qwen4-35B-A3B-EXL3-v3-24GB --donor-rates 2.0,2.5,3.0,3.5 \
-    --dense --engram Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf --out KFC-4.28bpw/KFC-4.28bpw.gguf
+python tools/exl3_experts_gguf.py --exl3 Qwen4-35B-A3B-EXL3-KFC-3.50bpw \
+    --donor Qwen4-35B-A3B-EXL3-v3-24GB --donor-rates 2.0,2.5,3.0,3.5 --out KFC-4.28bpw/KFC-4.28bpw.gguf
 ```
 
-Leave out `--engram` to keep UD-Q4_K_S's own n-gram table (IQ4_NL, 11.5 GB; the Q8_0 one is 21.8 GB, read from RAM
-or disk, and closer to the model). The engine flags it runs with on an 8 GB card and 32 GB of RAM (`--model` takes
-the output's first file; `--no-draft` in place of `--draft-model` runs without the drafter):
+Leave out `--donor` and `--donor-rates` for KFC-3.65bpw, KFC's quant as it is. The output is 20.4 GB of model files
+and the 20.8 GB n-gram table, which the engine reads from disk or RAM. The engine flags it runs with on an 8 GB card
+and 32 GB of RAM (`--model` takes the output's first file; `--no-draft` in place of `--draft-model` runs without the
+drafter):
 
 ```
 --model KFC-4.28bpw/KFC-4.28bpw.gguf --max-context 262144 --kv q8_0 --kv-block-cache --ple-direct --threads 8
@@ -44,21 +46,30 @@ the output's first file; `--no-draft` in place of `--draft-model` runs without t
 ```
 
 They go in the `args` of the terminal server's config (`terminal/serve/server.py --engine strata --config FILE`),
-as for any strata-poly model.
+as for any strata-poly model. At load the engine quantizes the Hyper-Connection and beta / alpha matrices, which the
+checkpoint holds in BF16, to Q8_0 (`STRATA_POLY_HC_Q8=0` keeps them BF16).
 
 ## A first build
+
+```
+python tools/exl3_experts_gguf.py --exl3 kfc-3.50bpw --out out/model.gguf
+```
+
+- `--exl3`: the EXL3 quant's folder (its `.safetensors`, `config.json` and tokenizer files).
+- `--split N`: the number of experts files of the output (below), 4 by default. `--split 0` writes one GGUF instead.
+
+### Into an existing GGUF
 
 ```
 python tools/exl3_experts_gguf.py --gguf Qwen4-...-00001-of-00002.gguf --exl3 kfc-3.50bpw --dense --out out/model.gguf
 ```
 
 - `--gguf`: the GGUF the rest comes from (metadata, token tables, norms, router). For a split GGUF, its first file.
-- `--exl3`: the EXL3 quant's folder (its `.safetensors` and `config.json`).
 - `--dense`: also the attention, gated delta net and shared expert linears from EXL3. `--head` takes the output
   matrix, `--mtp` the MTP layer's linears. Each takes a folder of its own after it, e.g. `--dense OTHER_QUANT`.
-- `--split N`: the number of experts files of the output (below), 4 by default. `--split 0` writes a standard
-  numbered GGUF instead, which any strata-poly opens: name the output `NAME-00001-of-0000N.gguf` with the source's
-  count and the source's other files are hard-linked beside it under the same numbering.
+  Without `--gguf` all three are on.
+- With `--split 0`, name the output `NAME-00001-of-0000N.gguf` with the source's count and the source's other files
+  are hard-linked beside it under the same numbering: a standard numbered GGUF, which any strata-poly opens.
 
 ## Recipes
 
@@ -66,11 +77,9 @@ Keep the options in a JSON file and build from it:
 
 ```json
 {
-  "gguf": "../unsloth/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf",
   "exl3": "../Qwen4-35B-A3B-EXL3-KFC-3.50bpw",
   "donor": "../Qwen4-35B-A3B-EXL3-v3-24GB",
   "donor_rates": [2.0, 2.5, 3.0, 3.5],
-  "dense": true,
   "split": 4,
   "out": "../KFC-4.28bpw/KFC-4.28bpw.gguf"
 }
@@ -103,9 +112,9 @@ By default (`--split 4`) the output is:
 
 - `OUT`: the metadata and every tensor but the routed experts.
 - N files of the experts of consecutive layers, named `OUT-stem.experts-L00-L09.<hash>.gguf`. The hash covers what is
-  in the file: its source files (names, sizes and dates), the rates and the donors.
-- Hard links to the GGUF's other files (Qwen4's per-layer n-gram table), or to `--engram FILE` in place of the one
-  that holds that table.
+  in the file: the source files it is read from (names, sizes and dates), the rates and the donors.
+- From an EXL3 quant alone: the n-gram table, `OUT-stem.ngram.<hash>.gguf`. With `--gguf`: hard links to the GGUF's
+  other files (Qwen4's per-layer n-gram table). `--engram FILE` links a GGUF n-gram table in place of either.
 
 `OUT` lists these files, and strata-poly opens exactly those. Other GGUF readers need `--split 0`. A rebuild keeps every experts file already there under
 its hash, so a change to a few layers writes only their file and `OUT`. Experts files that are no longer listed are
@@ -117,8 +126,8 @@ Hard links need the output on the same disk as the files linked.
 - `--dry-run`: what the output would hold (sizes, bits per weight, rates per layer, which files would be written or
   kept), and nothing written. With `--vram-gib 3.5` it also says about how many experts 3.5 GiB holds. The engine
   counts its own from the VRAM left after the dense weights and the KV cache.
-- Before writing, the tool checks that every EXL3 folder is of the GGUF's model (`config.json`: layers, experts,
-  sizes), that it is an EXL3 quant, that every matrix it takes is whole, of a rate the kernels take and a mul1 quant,
+- Before writing, the tool checks that every EXL3 folder is of the model (`config.json`: layers, experts, sizes),
+  that it is an EXL3 quant, that every matrix it takes is whole, of a rate the kernels take and a mul1 quant,
   and that the disk has room for what will be written (1 GiB kept spare).
 - `--verify` (with the build's options): reads the output back and checks every tensor against the bytes the options
   make. Nothing is written.
@@ -129,9 +138,11 @@ Hard links need the output on the same disk as the files linked.
 
 `ARCHS` in the tool says, for each GGUF architecture, where its layers are in the EXL3 checkpoint, which GGUF tensors
 `--dense` takes, and which `config.json` fields must agree with the GGUF. Qwen4-35B-A3B and Qwen3.8-Flash-Next share
-the `qwen4exp` entry. A model with other names is a new entry.
+the `qwen4exp` entry. A model with other names is a new entry. Converting a checkpoint alone (without `--gguf`) is written for Qwen4's
+checkpoints (`Repo` in the tool).
 
 ## Tests
 
-`python tools/test_exl3_experts_gguf.py` builds small GGUF and EXL3 files and checks the output against the format's
-definition. It needs no model and no GPU.
+`python tools/test_exl3_experts_gguf.py` builds small GGUF and EXL3 files (and a small EXL3 checkpoint with its
+tokenizer and n-gram table) and checks the output against the format's definition and llama.cpp's rules. It needs no
+model and no GPU.
