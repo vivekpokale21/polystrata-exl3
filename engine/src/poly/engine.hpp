@@ -2129,8 +2129,13 @@ protected:
     /// values in half the bytes; any other as kAnyMat.
     /// kHcFp8: opt-in row-scaled FP8 E4M3 Hyper-Connection rows (--hc-fp8 / STRATA_POLY_HC_FP8=1) on CUDA SM89+;
     /// quantizes eligible F32/F16/BF16/Q8_0 HC matrices at load time before fill_expert_cache() to reclaim VRAM.
-    enum Want { kF32, kFloatMat, kAnyMat, kGuessMat, kExactBF16, kHcFp8 };
+    /// kQ8OfFloat: an F32 / F16 / BF16 matrix quantized to Q8_0 at load (quantize_q8_0_ref, the bytes llama.cpp's
+    /// converter writes), for a file that holds as floats a matrix the kernels run fastest in Q8_0 (an EXL3
+    /// checkpoint's Hyper-Connection and beta / alpha projections); any other type as kAnyMat.  Only from q8_want().
+    enum Want { kF32, kFloatMat, kAnyMat, kGuessMat, kExactBF16, kHcFp8, kQ8OfFloat };
     bool hc_fp8_active() const noexcept { return hc_fp8_on_; }
+    /// kQ8OfFloat for a float tensor t while STRATA_POLY_HC_Q8 is on (default; =0 keeps the file's floats), else w.
+    Want q8_want(const TensorInfo* t, Want w) const noexcept;
     /// Upload preference for MoE shared expert projections (load_moe()) and LM head (load()).
     virtual Want shexp_want() const { return kAnyMat; }
     virtual Want head_want() const { return kAnyMat; }
@@ -2162,6 +2167,9 @@ protected:
     uint32_t guess_type_ = 2;   ///< kTypeQ4_0
     int requant_tensors_ = 0;
     size_t requant_saved_bytes_ = 0;
+    bool hc_q8_on_ = true;   ///< STRATA_POLY_HC_Q8 (q8_want())
+    int hc_q8_tensors_ = 0;
+    size_t hc_q8_bytes_ = 0;   ///< the Q8_0 bytes they are on the card
     Dev upload(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                float (*fix)(float) = nullptr);
     Dev upload_as(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,

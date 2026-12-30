@@ -10446,6 +10446,10 @@ float Engine::global_scale(const TensorInfo& t) const {
     return v;
 }
 
+Engine::Want Engine::q8_want(const TensorInfo* t, Want w) const noexcept {
+    return hc_q8_on_ && t && (t->type == kTypeF32 || t->type == kTypeF16 || t->type == kTypeBF16) ? kQ8OfFloat : w;
+}
+
 bool Engine::exact_bf16(const TensorInfo* t) const {
     if (!t || t->type != kTypeF32) return false;
     const uint32_t* v = (const uint32_t*) home(*t).data(*t);
@@ -10499,22 +10503,30 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
             if (p) drop_pages(p, n);
         }
     } drop{dense_ ? (const uint8_t*) home(*t).data(*t) : nullptr, bytes};
-    if (want == kGuessMat && !fix && type_block_values(guess_type_) > 0 &&
-        n_in % type_block_values(guess_type_) == 0 && (t->type == kTypeF32 || type_converts(t->type))) {
-        const size_t row = strata::quant::row_bytes((int) guess_type_, n_in), out = row * (size_t) n_out;
+    // kGuessMat: guess_type_; kQ8OfFloat: Q8_0 of a float matrix
+    const uint32_t req_type = want == kQ8OfFloat ? 8u : guess_type_;
+    if ((want == kGuessMat || want == kQ8OfFloat) && !fix && type_block_values(req_type) > 0 &&
+        n_in % type_block_values(req_type) == 0 && (t->type == kTypeF32 || type_converts(t->type))) {
+        const size_t row = strata::quant::row_bytes((int) req_type, n_in), out = row * (size_t) n_out;
         if (out > 0 && out < bytes) {
-            const Dev d{dense_ ? dense_ + dense_at_ : nullptr, guess_type_, (int) n_in, (int) n_out};
-            void (*quantize)(const float*, void*, int64_t) = guess_type_ == 6    ? strata::quant::quantize_q5_0_ref
-                                                             : guess_type_ == 12 ? strata::poly::quantize_q4_K_ref
-                                                             : guess_type_ == 13 ? strata::quant::quantize_q5_K_ref
-                                                             : guess_type_ == 14 ? strata::quant::quantize_q6_K_ref
-                                                             : guess_type_ == 20 ? strata::quant::quantize_iq4_nl_ref
-                                                                                 : strata::quant::quantize_q4_0_ref;
+            const Dev d{dense_ ? dense_ + dense_at_ : nullptr, req_type, (int) n_in, (int) n_out};
+            void (*quantize)(const float*, void*, int64_t) = req_type == 8     ? strata::quant::quantize_q8_0_ref
+                                                             : req_type == 6  ? strata::quant::quantize_q5_0_ref
+                                                             : req_type == 12 ? strata::poly::quantize_q4_K_ref
+                                                             : req_type == 13 ? strata::quant::quantize_q5_K_ref
+                                                             : req_type == 14 ? strata::quant::quantize_q6_K_ref
+                                                             : req_type == 20 ? strata::quant::quantize_iq4_nl_ref
+                                                                              : strata::quant::quantize_q4_0_ref;
             dense_at_ += pad(out) + kTail;
             if (!dense_) return d;
             if (dense_at_ > dense_bytes_) throw std::logic_error("the dense arena is too small for " + t->name);
-            ++requant_tensors_;
-            requant_saved_bytes_ += bytes - out;
+            if (want == kQ8OfFloat) {
+                ++hc_q8_tensors_;
+                hc_q8_bytes_ += out;
+            } else {
+                ++requant_tensors_;
+                requant_saved_bytes_ += bytes - out;
+            }
             // a few thousand rows at a time, to floats and to guess_type_, on threads of their own: the engine's are
             // not started yet
             const size_t in_row = bytes / (size_t) n_out;
@@ -10583,7 +10595,7 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
 #else
     if (want == kHcFp8) want = kAnyMat;
 #endif
-    if (want == kGuessMat) want = kAnyMat;
+    if (want == kGuessMat || want == kQ8OfFloat) want = kAnyMat;
     bool x3 = false;   // an EXL3 dense matrix: as it is, its parts noted (x3_lin())
 #if defined(STRATA_POLY_EXL3_GPU)
     x3 = !fix && want == kAnyMat && exl3_experts(t->type);
@@ -18169,6 +18181,10 @@ void Engine::load(const Options& o) {
     tok_type_ = te->type;
     tok_embd_ = gg_->data(*te);
 
+    {
+        const char* v = std::getenv("STRATA_POLY_HC_Q8");
+        hc_q8_on_ = !(v && *v && std::atoi(v) == 0);
+    }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #if !defined(STRATA_USE_HIP)
     poly::cuda_bf16_tc_decode_warm();
@@ -18238,8 +18254,14 @@ void Engine::load(const Options& o) {
             zero_vram(dense_, dense_bytes_ + 256);   // between the tensors: kTail
             requant_tensors_ = 0;
             requant_saved_bytes_ = 0;
+            hc_q8_tensors_ = 0;
+            hc_q8_bytes_ = 0;
         }
     }
+    if (hc_q8_tensors_ > 0)
+        std::fprintf(stderr, "strata-poly: %d float matrices quantized to Q8_0 at load (%.1f MiB; STRATA_POLY_HC_Q8=0 "
+                             "keeps them as floats)\n",
+                     hc_q8_tensors_, (double) hc_q8_bytes_ / 1048576.0);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (hc_fp8_count_ > 0) {
         const double orig_mib = (double) hc_fp8_orig_bytes_ / 1048576.0;

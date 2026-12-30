@@ -1627,11 +1627,13 @@ Qwen4::GrWeights Qwen4::load_gr(int il, const char* prefix, bool need_inject) {
     const Want dense_mat = dense_type_ ? kGuessMat : kAnyMat;
     GrWeights w{};
     const Want hc_want = hc_fp8_active() ? kHcFp8 : dense_mat;
+    // an HC matrix the file holds as floats: Q8_0 at load (q8_want()), unless --hc-fp8 or --dense-requant decides
+    auto hc_as = [&](const TensorInfo* t) { return hc_want == kAnyMat ? q8_want(t, kAnyMat) : hc_want; };
     w.norm = load_hc_norm(get_t("_norm.weight"), full_name("_norm.weight"));
     const TensorInfo* t_merged = need_inject ? get_t("_down_inject.weight") : nullptr;
     if (t_merged) {
         w.down_inject = upload(t_merged, full_name("_down_inject.weight"),
-                               hc_dim_, hc_lr_ + hc_, hc_want);
+                               hc_dim_, hc_lr_ + hc_, hc_as(t_merged));
     } else {
         const TensorInfo* t_down = get_t("_down.weight");
         const TensorInfo* t_inject = need_inject ? get_t("_inject.weight") : nullptr;
@@ -1645,12 +1647,13 @@ Qwen4::GrWeights Qwen4::load_gr(int il, const char* prefix, bool need_inject) {
         } else
 #endif
         {
-            w.down = upload(t_down, full_name("_down.weight"), hc_dim_, hc_lr_, hc_want);
+            w.down = upload(t_down, full_name("_down.weight"), hc_dim_, hc_lr_, hc_as(t_down));
             if (need_inject)
-                w.inject = upload(t_inject, full_name("_inject.weight"), hc_dim_, hc_, hc_want);
+                w.inject = upload(t_inject, full_name("_inject.weight"), hc_dim_, hc_, hc_as(t_inject));
         }
     }
-    w.up = upload(get_t("_up.weight"), full_name("_up.weight"), hc_lr_, hc_dim_, hc_want);
+    const TensorInfo* t_up = get_t("_up.weight");
+    w.up = upload(t_up, full_name("_up.weight"), hc_lr_, hc_dim_, hc_as(t_up));
     return w;
 }
 
@@ -1693,7 +1696,8 @@ void Qwen4::load_layer(int il) {
             B.wz = dmat("attn_gate.weight", n_embd_, d_inner_);
         }
         if (tensor(il, "ssm_beta_alpha.weight")) {
-            B.beta_alpha = mat("ssm_beta_alpha.weight", n_embd_, 2 * v_heads_);
+            B.beta_alpha = upload(tensor(il, "ssm_beta_alpha.weight"), blk(il, "ssm_beta_alpha.weight"), n_embd_,
+                                  2 * v_heads_, q8_want(tensor(il, "ssm_beta_alpha.weight"), kAnyMat));
         } else {
             B.alpha = mat("ssm_alpha.weight", n_embd_, v_heads_);
             B.beta = mat("ssm_beta.weight", n_embd_, v_heads_);
@@ -1808,7 +1812,8 @@ void Qwen4::load_drafter() {
     auto part = [&](const char* n, int64_t a, int64_t b, Want w) {
         return upload(tensor(n_layer_, n), blk(n_layer_, n), a, b, w);
     };
-    d_proj_ = part("nextn.eh_proj.weight", 2 * n_embd_, n_embd_, dense_type_ ? kGuessMat : kAnyMat);
+    d_proj_ = part("nextn.eh_proj.weight", 2 * n_embd_, n_embd_,
+                   dense_type_ ? kGuessMat : q8_want(tensor(n_layer_, "nextn.eh_proj.weight"), kAnyMat));
     d_enorm_ = part("nextn.enorm.weight", n_embd_, 1, kF32);
     d_hnorm_ = load_hc_norm(tensor(n_layer_, "nextn.hnorm.weight"), blk(n_layer_, "nextn.hnorm.weight"));
     d_hc_head_ = load_gr(n_layer_, "nextn.hc_head", false);
