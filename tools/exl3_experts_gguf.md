@@ -5,6 +5,47 @@ writes a GGUF whose routed experts (and, if asked, its other linears) are the EX
 the EXL3 tensors with its own kernels. Nothing is quantized again: the output's EXL3 tensors are the quants' trellis,
 suh and svh, reordered for the kernels. It needs Python 3 and no other package.
 
+## Qwen4-35B-A3B from start to finish
+
+KFC-4.28bpw, the model this was made for: spiritbuun's EXL3-KFC 3.50 bpw quant, with every expert KFC keeps at 2 to
+3.5 bits taken from Mia-AiLab's flat 4-bit EXL3 quant instead (KFC's 4 and 5-bit experts stay), KFC's own EXL3 dense
+linears, and unsloth's UD-Q4_K_S for the rest. 19.2 GB, 4.28 bits a weight (experts 4.09). It needs:
+
+| what | where |
+|---|---|
+| base GGUF, both files | `unsloth/Qwen4-35B-A3B-GGUF`, `UD-Q4_K_S/` |
+| EXL3 quant | `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.50bpw` |
+| donor (4-bit experts) | `Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-24GB` |
+| n-gram table, Q8_0 (optional) | `unsloth/Qwen4-35B-A3B-GGUF`, `Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf` |
+| drafter (optional) | `RadixArk/Qwen4-35B-A3B-Dflash2` |
+
+Build the engine (CUDA, Linux or Windows):
+
+```
+cmake -S engine -B build -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native
+cmake --build build --target strata-poly -j8
+```
+
+Convert (a few minutes):
+
+```
+python tools/exl3_experts_gguf.py --gguf UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf \
+    --exl3 Qwen4-35B-A3B-EXL3-KFC-3.50bpw --donor Qwen4-35B-A3B-EXL3-v3-24GB --donor-rates 2.0,2.5,3.0,3.5 \
+    --dense --engram Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf --out KFC-4.28bpw/KFC-4.28bpw.gguf
+```
+
+Leave out `--engram` to keep UD-Q4_K_S's own n-gram table (IQ4_NL, 11.5 GB; the Q8_0 one is 21.8 GB, read from RAM
+or disk, and closer to the model). The engine flags it runs with on an 8 GB card and 32 GB of RAM (`--model` takes
+the output's first file; `--no-draft` in place of `--draft-model` runs without the drafter):
+
+```
+--model KFC-4.28bpw/KFC-4.28bpw.gguf --max-context 262144 --kv q8_0 --kv-block-cache --ple-direct --threads 8
+--prompt-batch 2048 --draft-model Qwen4-35B-A3B-Dflash2
+```
+
+They go in the `args` of the terminal server's config (`terminal/serve/server.py --engine strata --config FILE`),
+as for any strata-poly model.
+
 ## A first build
 
 ```
@@ -26,17 +67,17 @@ Keep the options in a JSON file and build from it:
 ```json
 {
   "gguf": "../unsloth/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf",
-  "exl3": "../kfc-3.50bpw",
-  "donor": "../mia-v3-24gb-src",
-  "donor_rates": [3.0, 3.5],
+  "exl3": "../Qwen4-35B-A3B-EXL3-KFC-3.50bpw",
+  "donor": "../Qwen4-35B-A3B-EXL3-v3-24GB",
+  "donor_rates": [2.0, 2.5, 3.0, 3.5],
   "dense": true,
   "split": 4,
-  "out": "../exl3x-kfcp40d/kfcp40d.gguf"
+  "out": "../KFC-4.28bpw/KFC-4.28bpw.gguf"
 }
 ```
 
 ```
-python tools/exl3_experts_gguf.py --recipe kfcp40d.json
+python tools/exl3_experts_gguf.py --recipe KFC-4.28bpw.json
 ```
 
 Paths are relative to the recipe's folder. An option on the command line wins over the recipe. `--save-recipe FILE`
@@ -66,8 +107,7 @@ By default (`--split 4`) the output is:
 - Hard links to the GGUF's other files (Qwen4's per-layer n-gram table), or to `--engram FILE` in place of the one
   that holds that table.
 
-`OUT` lists these files, and strata-poly opens exactly those (strata-poly from the change that reads that list on;
-an older one, or another GGUF reader, needs `--split 0`). A rebuild keeps every experts file already there under
+`OUT` lists these files, and strata-poly opens exactly those. Other GGUF readers need `--split 0`. A rebuild keeps every experts file already there under
 its hash, so a change to a few layers writes only their file and `OUT`. Experts files that are no longer listed are
 removed. `--reuse DIR` links files of the same hash from another output's folder, so variants share them on disk.
 Hard links need the output on the same disk as the files linked.
