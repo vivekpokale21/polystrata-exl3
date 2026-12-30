@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import os
 import random
 import shutil
@@ -533,6 +534,27 @@ class ConverterTest(unittest.TestCase):
         self.assertIn('link the source', p.stdout)
 
 
+    def test_split_order(self):
+        # an experts file holds its tensors by layer, then gate, up, down, whatever the GGUF's order: the same file
+        # (and name) from a GGUF that lists them otherwise
+        self.run_tool('--split', '2')
+        _, names = self.split_files(self.out)
+        g = self.open(os.path.join(os.path.dirname(self.out), names[0]))
+        self.assertEqual([t[0] for t in g.tensors], ['blk.0.ffn_gate_exps.weight', 'blk.0.ffn_up_exps.weight',
+                                                     'blk.0.ffn_down_exps.weight'])
+        with open(os.path.join(os.path.dirname(self.out), names[0]), 'rb') as f:
+            want = f.read()
+        shuffled = [t for t in self.tensors if 'down_exps' in t[0]] + [t for t in self.tensors if 'down_exps' not in t[0]]
+        write_gguf(self.gguf, self.kvs, shuffled)
+        out2 = os.path.join(self.tmp.name, 'o2', 'out.gguf')
+        p = subprocess.run([sys.executable, TOOL, '--gguf', self.gguf, '--exl3', self.exl3, '--out', out2, '--split', '2'],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        _, names2 = self.split_files(out2)
+        self.assertEqual(names2[0], names[0])
+        with open(os.path.join(os.path.dirname(out2), names2[0]), 'rb') as f:
+            self.assertEqual(f.read(), want)
+
     def test_split_is_the_default(self):
         p = subprocess.run([sys.executable, TOOL, '--gguf', self.gguf, '--exl3', self.exl3, '--out', self.out],
                            capture_output=True, text=True)
@@ -540,6 +562,267 @@ class ConverterTest(unittest.TestCase):
         _, names = self.split_files(self.out)
         self.assertEqual(len(names), 2)   # 2 layers here: min(4, layers) files of a layer each
         self.assertEqual(json.loads(self.open(self.out).get('strata.exl3.recipe'))['split'], conv.SPLIT_DEFAULT)
+
+
+def bf16s(rng, n, scale=0.05):
+    """n random BF16 values (bytes) and them as floats."""
+    vals = [rng.uniform(-scale, scale) for _ in range(n)]
+    raw = struct.pack(f'<{n}f', *vals)
+    hi = bytes(b for i in range(0, len(raw), 4) for b in raw[i + 2:i + 4])
+    return hi, list(struct.unpack(f'<{n}f', bytes(b for i in range(0, len(hi), 2) for b in (0, 0, hi[i], hi[i + 1]))))
+
+
+class RepoTest(unittest.TestCase):
+    """--exl3 alone: a small Qwen4 EXL3 checkpoint (layer 0 a gated delta net layer with the PLE, layer 1 full
+    attention, layer 2 the MTP layer) made into a GGUF; its KVs and the tensors made from the checkpoint's values
+    against llama.cpp's rules written here."""
+    E, HC, LR, NE, FF, V = 2048, 2, 32, 2, 512, 512
+    NK, NV, DK, DV, HD, Q, KV, IH, ID, PH, PE, ROWS = 2, 4, 128, 128, 256, 2, 2, 4, 128, 4, 128, 6
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.dir = os.path.join(self.tmp.name, 'kfc')
+        os.mkdir(d)
+        self.out = os.path.join(self.tmp.name, 'out', 'solo.gguf')
+        rng = self.rng = random.Random(1230)
+        E, HC, LR, NE, FF, V = self.E, self.HC, self.LR, self.NE, self.FF, self.V
+        NK, NV, DK, DV, HD, Q, KV, IH, ID = self.NK, self.NV, self.DK, self.DV, self.HD, self.Q, self.KV, self.IH, self.ID
+        H = E * HC
+        text = {'model_type': 'qwen4_moe_text', 'hidden_size': E, 'num_hidden_layers': 2,
+                'layer_types': ['linear_attention', 'full_attention'], 'mtp_num_hidden_layers': 1,
+                'num_attention_heads': Q, 'num_key_value_heads': KV, 'head_dim': HD, 'max_position_embeddings': 4096,
+                'rope_parameters': {'mrope_section': [11, 11, 10], 'rope_theta': 10000000.0, 'partial_rotary_factor': 0.25},
+                'rms_norm_eps': 1e-06, 'num_experts': NE, 'num_experts_per_tok': 1, 'moe_intermediate_size': FF,
+                'shared_expert_intermediate_size': FF, 'linear_conv_kernel_dim': 4, 'linear_key_head_dim': DK,
+                'linear_num_key_heads': NK, 'linear_num_value_heads': NV, 'linear_value_head_dim': DV,
+                'full_attention_interval': 2, 'hc_count': HC, 'hc_lowrank': LR, 'indexer_n_heads': IH,
+                'indexer_head_dim': ID, 'indexer_budget': 64, 'indexer_compress_ratio': 4, 'ple_layer_ids': [1],
+                'ngram_size': 3, 'heads_per_ngram': 2, 'ple_conv_kernel_size': 4, 'ple_embed_dim': self.PE,
+                'split_ngram_parts': 2, 'vocab_size': V, 'eos_token_id': 500}
+        cfg = {'model_type': 'qwen4_moe', 'text_config': text, 'image_token_id': 501,
+               'quantization_config': {'quant_method': 'exl3'}}
+        vocab = {f't{i}': i for i in range(V - 20)}
+        added = [{'id': 500, 'content': '<|endoftext|>'}, {'id': 501, 'content': '<|image|>'},
+                 {'id': 502, 'content': '<|im_end|>'}]
+        files = {'config.json': cfg,
+                 'tokenizer.json': {'model': {'vocab': vocab, 'merges': ['t1 t2', ['t3', 't4']]}, 'added_tokens': added},
+                 'tokenizer_config.json': {'eos_token': '<|im_end|>', 'pad_token': '<|endoftext|>', 'add_bos_token': False},
+                 'generation_config.json': {'top_k': 20, 'top_p': 0.95, 'temperature': 1.0}}
+        for fn, v in files.items():
+            with open(os.path.join(d, fn), 'w') as f:
+                json.dump(v, f)
+        with open(os.path.join(d, 'chat_template.jinja'), 'w') as f:
+            f.write('{{ messages }}')
+        x = self.x = Exl3Dir(rng)
+        self.bf = {}   # name -> (BF16 bytes, floats, shape)
+        def bf(name, *shape):
+            n = 1
+            for s in shape:
+                n *= s
+            raw, vals = bf16s(rng, n)
+            self.bf[name] = (raw, vals, list(shape))
+        for il, pre in ((0, 'model.language_model.layers.0'), (1, 'model.language_model.layers.1'), (2, 'mtp.layers.0')):
+            for e in range(NE):
+                x.add(f'{pre}.mlp.experts.{e}.gate_proj', E, FF, 4)
+                x.add(f'{pre}.mlp.experts.{e}.up_proj', E, FF, 4)
+                x.add(f'{pre}.mlp.experts.{e}.down_proj', FF, E, 4)
+            for w, k, n in (('gate', E, FF), ('up', E, FF), ('down', FF, E)):
+                x.add(f'{pre}.mlp.shared_expert.{w}_proj', k, n, 8)
+            bf(f'{pre}.mlp.gate.weight', NE, E)
+            bf(f'{pre}.mlp.shared_expert_gate.weight', 1, E)
+            for hc in ('attn_hyper_connection', 'mlp_hyper_connection'):
+                bf(f'{pre}.{hc}.input_mix_weight_down.weight', LR, H)
+                bf(f'{pre}.{hc}.block_inject_weight.weight', HC, H)
+                bf(f'{pre}.{hc}.input_mix_weight_up.weight', H, LR)
+                bf(f'{pre}.{hc}.hc_norm.weight', H)
+            if il == 0:
+                la = pre + '.linear_attn'
+                x.add(f'{la}.in_proj_qkv', E, 2 * NK * DK + NV * DV, 8)
+                x.add(f'{la}.in_proj_z', E, NV * DV, 8)
+                x.add(f'{la}.out_proj', NV * DV, E, 8)
+                for n_, s in (('A_log', [NV]), ('dt_bias', [NV]), ('norm.weight', [DV]), ('in_proj_a.weight', [NV, E]),
+                              ('in_proj_b.weight', [NV, E]), ('conv1d.weight', [2 * NK * DK + NV * DV, 1, 4])):
+                    bf(f'{la}.{n_}', *s)
+                pl = pre + '.ple'
+                bf(f'{pl}.conv1d.weight', H, 1, 4)
+                bf(f'{pl}.key_proj.weight', H, self.PE)
+                bf(f'{pl}.value_proj.weight', E, self.PE)
+                for n_ in ('norm_conv', 'norm_key', 'norm_query'):
+                    bf(f'{pl}.{n_}.weight', H)
+            else:
+                sa = pre + '.self_attn'
+                x.add(f'{sa}.q_proj', E, 2 * Q * HD, 8)
+                x.add(f'{sa}.k_proj', E, KV * HD, 8)
+                x.add(f'{sa}.v_proj', E, KV * HD, 8)
+                x.add(f'{sa}.o_proj', Q * HD, E, 8)
+                bf(f'{sa}.q_norm.weight', HD)
+                bf(f'{sa}.k_norm.weight', HD)
+                bf(f'{sa}.indexer.q_layernorm.weight', ID)
+                bf(f'{sa}.indexer.k_layernorm.weight', ID)
+                if il == 1:
+                    x.add(f'{sa}.indexer.index_qk_proj', E, (IH + 1) * ID, 12)
+                else:
+                    bf(f'{sa}.indexer.index_qk_proj.weight', (IH + 1) * ID, E)
+        g = 'model.language_model.'
+        bf(g + 'embed_tokens.weight', V, E)
+        for p_ in (g + 'hyper_connection_mixer', 'mtp.hyper_connection_mixer'):
+            bf(f'{p_}.input_mix_weight_down.weight', LR, H)
+            bf(f'{p_}.input_mix_weight_up.weight', H, LR)
+            bf(f'{p_}.hc_norm.weight', H)
+        bf('mtp.fc_embedding.weight', E, E)
+        bf('mtp.fc_hidden.weight', E, E)
+        bf('mtp.pre_fc_norm_embedding.weight', E)
+        bf('mtp.pre_fc_norm_hidden.weight', H)
+        x.add('lm_head', E, V, 16)
+        x.write(d)
+        self.write_bf16(os.path.join(d, 'model-bf16.safetensors'))
+        self.write_ngram(os.path.join(d, 'ngram_embedding.safetensors'))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_bf16(self, path):
+        header, data = {}, bytearray()
+        for name, (raw, _, shape) in self.bf.items():
+            header[name] = {'dtype': 'BF16', 'shape': shape, 'data_offsets': [len(data), len(data) + len(raw)]}
+            data += raw
+        h = json.dumps(header).encode()
+        with open(path, 'wb') as f:
+            f.write(struct.pack('<Q', len(h)) + h + data)
+
+    def write_ngram(self, path):
+        """exllamav3's exl3_ngram_trellis: 2 shards of ROWS rows of 65 words, the head bias, the hash constants."""
+        pre = 'model.language_model.layers.0.ple.ple_embedding.'
+        self.shards = [self.rng.randbytes(self.ROWS * 130) for _ in range(2)]
+        self.bias = [self.rng.uniform(-1, 1) for _ in range(self.PH * 128)]
+        self.consts = {'layer_multipliers': [3, 5, 7], 'ngram_heads_offsets': [0, 3, 6, 9],
+                       'ngram_heads_vocab_sizes': [3, 3, 3, 3]}
+        parts = [(f'{pre}ngram_embedding.shard_{i}.trellis', 'I16', [self.ROWS, 65], s) for i, s in enumerate(self.shards)]
+        parts.append((f'{pre}ngram_embedding.head_bias', 'F16', [self.PH, 128], struct.pack(f'<{len(self.bias)}e', *self.bias)))
+        parts += [(pre + k, 'I64', [len(v)], struct.pack(f'<{len(v)}q', *v)) for k, v in self.consts.items()]
+        header, data = {'__metadata__': {'format': 'exl3_ngram_trellis', 'K': '8', 'row_dim': '128', 'codebook': 'mul1'}}, bytearray()
+        for name, dtype, shape, raw in parts:
+            header[name] = {'dtype': dtype, 'shape': shape, 'data_offsets': [len(data), len(data) + len(raw)]}
+            data += raw
+        h = json.dumps(header).encode()
+        with open(path, 'wb') as f:
+            f.write(struct.pack('<Q', len(h)) + h + data)
+
+    def run_tool(self, *flags, ok=True):
+        p = subprocess.run([sys.executable, TOOL, '--exl3', self.dir, '--out', self.out, *flags], capture_output=True, text=True)
+        self.assertEqual(p.returncode == 0, ok, p.stdout + p.stderr)
+        return p
+
+    def model(self):
+        """Every tensor of the output (all its files): name -> (dims, type, bytes)."""
+        g = conv.Gguf(self.out)
+        self.addCleanup(g.f.close)
+        gs = [g] + [conv.Gguf(os.path.join(os.path.dirname(self.out), n)) for n in g.get('strata.split.files') or []]
+        out = {}
+        for h in gs:
+            if h is not g:
+                self.addCleanup(h.f.close)
+            for i, (name, dims, ttype, _) in enumerate(h.tensors):
+                off, size = h.tensor_bytes(i)   # (to the next tensor: with the alignment's zeros)
+                n = 1
+                for x in dims:
+                    n *= x
+                if ttype in (0, 30):
+                    size = n * (4 if ttype == 0 else 2)
+                elif ttype == 232:
+                    size = dims[1] * 130
+                out[name] = (dims, ttype, h.read(off, size))
+        return g, out
+
+    def f32(self, raw):
+        return list(struct.unpack(f'<{len(raw) // 4}f', raw))
+
+    def test_kvs(self):
+        self.run_tool('--split', '0')
+        g, _ = self.model()
+        self.assertEqual(g.get('general.architecture'), 'qwen4exp')
+        want = {'qwen4exp.block_count': 3, 'qwen4exp.nextn_predict_layers': 1, 'qwen4exp.embedding_length': self.E,
+                'qwen4exp.ssm.inner_size': self.NV * self.DV, 'qwen4exp.ssm.group_count': self.NK,
+                'qwen4exp.attention.compress_ratios': [0, 4, 4], 'qwen4exp.attention.recurrent_layers': [True, False, False],
+                'qwen4exp.rope.dimension_count': 64, 'qwen4exp.rope.dimension_sections': [11, 11, 10, 0],
+                'qwen4exp.ple.layers': [0], 'qwen4exp.ple.eos_token_id': 500, 'qwen4exp.ple.image_token_id': 501,
+                'qwen4exp.ple.layer_multipliers': [3, 5, 7], 'qwen4exp.embedding_length_per_layer_input': 128,
+                'tokenizer.ggml.eos_token_id': 502, 'tokenizer.ggml.padding_token_id': 500,
+                'tokenizer.ggml.merges': ['t1 t2', 't3 t4'], 'tokenizer.chat_template': '{{ messages }}',
+                'general.sampling.top_k': 20}
+        def value(key):   # numeric arrays from their bytes (the reader keeps strings and scalars)
+            vtype, raw = next((vt, r) for k, vt, r, _ in g.kv if k == key)
+            if vtype != 9:
+                return g.get(key)
+            etype, n = struct.unpack_from('<IQ', raw)
+            if etype == 8:
+                return g.get(key)
+            fmt = {0: 'B', 4: 'I', 5: 'i', 7: '?', 10: 'Q'}[etype]
+            return list(struct.unpack_from(f'<{n}{fmt}', raw, 12))
+        for k, v in want.items():
+            self.assertEqual(value(k), v, k)
+        toks = value('tokenizer.ggml.tokens')
+        self.assertEqual((len(toks), toks[0], toks[499], toks[502], toks[503]), (self.V, 't0', '[PAD499]', '<|im_end|>', '[PAD503]'))
+        types = value('tokenizer.ggml.token_type')
+        self.assertEqual(types[:1] + types[490:504], [1, 1, 1] + [5] * 8 + [3, 3, 3, 5])   # vocab, missing, added
+
+    def test_tensors(self):
+        self.run_tool('--split', '0')
+        _, t = self.model()
+        bf = lambda n: self.bf[n][1]   # noqa: E731
+        f32 = lambda n: self.f32(t[n][2])   # noqa: E731
+        nk, nv, r = self.NK, self.NV, self.NV // self.NK
+        tiled = [(h % nk) * r + h // nk for h in range(nv)]
+        la, sa = 'model.language_model.layers.0.linear_attn.', 'model.language_model.layers.1.self_attn.'
+        self.assertEqual(f32('blk.0.ssm_norm.weight'), bf(la + 'norm.weight'))   # no + 1
+        self.assertEqual(f32('blk.1.attn_q_norm.weight'), [v + 1 for v in bf(sa + 'q_norm.weight')])
+        self.assertEqual(f32('blk.0.ssm_a'), [struct.unpack('<f', struct.pack('<f', -math.exp(bf(la + 'A_log')[j])))[0] for j in tiled])
+        rows = lambda n: [self.bf[n][0][i * 2 * self.E:(i + 1) * 2 * self.E] for i in range(nv)]   # noqa: E731
+        self.assertEqual(t['blk.0.ssm_beta_alpha.weight'][2],
+                         b''.join(rows(la + 'in_proj_b.weight')[j] for j in tiled) + b''.join(rows(la + 'in_proj_a.weight')[j] for j in tiled))
+        cv = bf(la + 'conv1d.weight')
+        qk = 2 * nk * self.DK
+        want = cv[:qk * 4] + [v for j in tiled for v in cv[(qk + j * self.DV) * 4:(qk + (j + 1) * self.DV) * 4]]
+        self.assertEqual(f32('blk.0.ssm_conv1d.weight'), want)
+        fe, fh = self.bf['mtp.fc_embedding.weight'][0], self.bf['mtp.fc_hidden.weight'][0]
+        row = 2 * self.E
+        self.assertEqual(t['blk.2.nextn.eh_proj.weight'][2], b''.join(fe[o * row:(o + 1) * row] + fh[o * row:(o + 1) * row] for o in range(self.E)))
+        down = 'model.language_model.layers.1.attn_hyper_connection.'
+        self.assertEqual(t['blk.1.hc_attn_down_inject.weight'][:2], ([self.E * self.HC, self.LR + self.HC], 30))
+        self.assertEqual(t['blk.1.hc_attn_down_inject.weight'][2],
+                         self.bf[down + 'input_mix_weight_down.weight'][0] + self.bf[down + 'block_inject_weight.weight'][0])
+        self.assertEqual(t['token_embd.weight'][:2], ([self.E, self.V], 30))
+        w = self.bf['mtp.layers.0.self_attn.indexer.index_qk_proj.weight'][0]
+        q = self.IH * self.ID * self.E * 2
+        self.assertEqual((t['blk.2.indexer.q_proj.weight'][2], t['blk.2.indexer.k_proj.weight'][2]), (w[:q], w[q:]))
+        # the main layers' fused indexer: EXL3, as the format makes it; the n-gram table: the shards' rows, its bias
+        self.assertEqual(t['blk.1.indexer.qk_proj.weight'][1], conv.TYPE_EXL3_BASE + 12)
+        self.assertEqual(t['blk.1.indexer.qk_proj.weight'][2], ref_blob(self.x.mats[sa + 'indexer.index_qk_proj']))
+        self.assertEqual(t['per_layer_token_embd.weight'][:2], ([128, 2 * self.ROWS], 232))
+        self.assertEqual(t['per_layer_token_embd.weight'][2], b''.join(self.shards))
+        self.assertEqual(t['per_layer_token_embd.bias'][:2], ([128, self.PH], 0))
+        self.assertEqual(f32('per_layer_token_embd.bias'), [struct.unpack('<e', struct.pack('<e', v))[0] for v in self.bias])
+        self.assertEqual(t['output.weight'][1], conv.TYPE_EXL3_BASE + 16)
+        self.assertNotIn('blk.1.indexer.q_proj.weight', t)
+
+    def test_split_and_verify(self):
+        self.run_tool()
+        g, t = self.model()
+        names = g.get('strata.split.files')
+        ngram = [n for n in names if '.ngram.' in n]
+        self.assertEqual(len(ngram), 1)
+        h = conv.Gguf(os.path.join(os.path.dirname(self.out), ngram[0]))
+        self.addCleanup(h.f.close)
+        self.assertEqual([x[0] for x in h.tensors], ['per_layer_token_embd.weight'])
+        self.run_tool('--verify')
+        before = os.stat(os.path.join(os.path.dirname(self.out), ngram[0])).st_ino
+        self.run_tool()   # a rebuild keeps the table's file
+        self.assertEqual(os.stat(os.path.join(os.path.dirname(self.out), ngram[0])).st_ino, before)
+
+    def test_refused(self):
+        os.remove(os.path.join(self.dir, 'tokenizer.json'))
+        p = self.run_tool('--split', '0', ok=False)
+        self.assertIn('no tokenizer.json', p.stderr)
 
 
 if __name__ == '__main__':

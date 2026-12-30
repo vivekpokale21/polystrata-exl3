@@ -1,7 +1,20 @@
 #!/usr/bin/env python3
-"""Replace a Qwen4 GGUF's routed experts with an EXL3 (exllamav3) quant's.
+"""Make a strata-poly GGUF from a Qwen4 EXL3 (exllamav3) quant, or replace a Qwen4 GGUF's routed experts with one's.
 
+    python tools/exl3_experts_gguf.py --exl3 EXL3_DIR --out OUT.gguf
     python tools/exl3_experts_gguf.py --gguf MODEL-00001-of-0000N.gguf --exl3 EXL3_DIR --out OUT-00001-of-0000N.gguf
+
+Without --gguf, everything comes from the EXL3 checkpoint directory (config.json, tokenizer.json, tokenizer_config.json,
+chat_template.jinja, generation_config.json, its .safetensors and ngram_embedding.safetensors): the metadata and the
+tokenizer as llama.cpp's converter writes them, its EXL3 linears, experts, head and MTP layer as they are, the rest as
+llama.cpp makes them from the checkpoint's own values (F32 vectors and router, BF16 matrices; norms + 1, the gated delta
+net's value heads tiled, beta | alpha), the indexer's fused q | k EXL3 matrix as it is (the engine splits it), and the
+n-gram table's trellis rows as they are (type 224 + K, 130 bytes a row at K 8, per_layer_token_embd.bias beside it):
+with --split, the table is a file of its own (OUT's stem + .ngram.<hash>.gguf), kept across rebuilds.  The engine
+quantizes the Hyper-Connection and beta / alpha matrices to Q8_0 at load (STRATA_POLY_HC_Q8=0 keeps them BF16).
+--donor / promote work as below.  The vision tower is not taken.
+
+With --gguf:
 
 Copies the GGUF (its metadata and every other tensor byte for byte) and writes each layer's ffn_gate_exps,
 ffn_up_exps and ffn_down_exps from the EXL3 model's per-expert tensors (model.language_model.layers.L.mlp.experts.E.*,
@@ -57,8 +70,10 @@ the bytes outputs hold and share; --engram FILE (with --split) links that table 
 whole guide: tools/exl3_experts_gguf.md.
 """
 import argparse
+import array
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -142,7 +157,7 @@ class SafeTensors:
     """The tensors of a directory of .safetensors files, read by name."""
 
     def __init__(self, directory):
-        self.where = {}
+        self.where, self.file_ident, self.ident_cache = {}, {}, {}
         self.ident = [os.path.realpath(directory)]   # what a file built from it depends on (--split's hashes)
         for fn in sorted(os.listdir(directory)):
             if not fn.endswith('.safetensors'):
@@ -150,6 +165,7 @@ class SafeTensors:
             path = os.path.join(directory, fn)
             st = os.stat(path)
             self.ident.append([fn, st.st_size, st.st_mtime_ns])
+            self.file_ident[path] = self.ident[-1]
             with open(path, 'rb') as f:
                 n, = struct.unpack('<Q', f.read(8))
                 header = json.loads(f.read(n))
@@ -157,6 +173,14 @@ class SafeTensors:
                 if name != '__metadata__':
                     self.where[name] = (path, 8 + n, info)
         self.files = {}
+
+    def ident_of(self, prefix):
+        """self.ident narrowed to the files holding a tensor under prefix: a file built from those alone keeps its
+        hash when the directory gains another file (e.g. the n-gram table's)."""
+        if prefix not in self.ident_cache:
+            self.ident_cache[prefix] = [self.ident[0]] + [list(x) for x in sorted(
+                {tuple(self.file_ident[p]) for n, (p, _, _) in self.where.items() if n.startswith(prefix)})]
+        return self.ident_cache[prefix]
 
     def info(self, name):
         if name not in self.where:
@@ -173,6 +197,356 @@ class SafeTensors:
         return f.read(b - a)
 
 
+def kv_num(key, vtype, value):
+    return (key, vtype, struct.pack(Gguf._SCALAR[vtype], value), value)
+
+
+def kv_nums(key, etype, values):
+    fmt = Gguf._SCALAR[etype]
+    return (key, 9, struct.pack('<IQ', etype, len(values)) + struct.pack('<%d%s' % (len(values), fmt[1]), *values),
+            list(values))
+
+
+TYPE_F32, TYPE_BF16 = 0, 30
+TYPE_NGRAM_BASE = 224   # an EXL3 n-gram table (exllamav3's exl3_ngram_trellis): type 224 + K, a row of 128 values a block
+TOKEN_NORMAL, TOKEN_CONTROL, TOKEN_UNUSED = 1, 3, 5
+
+
+def bf16_rows(raw):
+    """BF16 bytes as F32 bytes (exact)."""
+    h = array.array('H')
+    h.frombytes(raw)
+    return array.array('I', [v << 16 for v in h]).tobytes()
+
+
+def f32s(values):
+    return struct.pack('<%df' % len(values), *values)
+
+
+def floats_of_bf16(raw):
+    return list(struct.unpack('<%df' % (len(raw) // 2), bf16_rows(raw)))
+
+
+class Repo:
+    """A GGUF's metadata and its tensors made from one EXL3 checkpoint directory alone (config.json, the tokenizer
+    files, the .safetensors and the n-gram table's), in place of a GGUF to copy them from.  kv, tensors, get() and
+    align as Gguf's; a tensor this class writes has its bytes from produce(name), streamed; the EXL3 linears, the
+    experts and the head are main()'s, as for a GGUF.  The tensors as llama.cpp's converter makes them (its qwen4exp
+    and Qwen3.5 rules: norms + 1, -exp(A_log), the gated delta net's value heads tiled, beta | alpha), every value
+    the checkpoint's own: F32 for vectors and the router, BF16 matrices as they are, the n-gram table's trellis rows
+    as they are (type 224 + K, with its per-head bias beside it)."""
+
+    ARCH = 'qwen4exp'
+    PRE = {'qwen4exp': 'qwen4'}   # llama.cpp's pre-tokenizer name for the architecture
+
+    def __init__(self, directory):
+        self.path = directory
+        self.align = ALIGN_DEFAULT
+        self.st = SafeTensors(directory)
+        self.size = sum(x[1] for x in self.st.ident[1:])   # the checkpoint's bytes (--dry-run's report)
+
+        def load(fn, need=True):
+            p = os.path.join(directory, fn)
+            if not os.path.exists(p):
+                if need:
+                    raise SystemExit(f'{directory}: no {fn} (an EXL3 checkpoint without --gguf needs it)')
+                return None
+            with open(p, encoding='utf-8') as f:
+                return f.read() if fn.endswith('.jinja') else json.load(f)
+        cfg = load('config.json')
+        self.cfg = c = cfg.get('text_config', cfg)
+        if (cfg.get('quantization_config') or {}).get('quant_method') != 'exl3':
+            raise SystemExit(f'{directory}: config.json is not an EXL3 quant\'s')
+        if cfg.get('model_type') not in ('qwen4_moe',) and c.get('model_type') not in ('qwen4_moe_text',):
+            raise SystemExit(f'{directory}: model_type {cfg.get("model_type")!r}; without --gguf this tool knows Qwen4 '
+                             f'(qwen4_moe) checkpoints')
+        gen = load('generation_config.json', False) or {}
+        tok = load('tokenizer.json')
+        tcfg = load('tokenizer_config.json')
+        template = load('chat_template.jinja', False) or tcfg.get('chat_template')
+        a = self.ARCH
+        n_main, n_mtp = c['num_hidden_layers'], c.get('mtp_num_hidden_layers', 0)
+        self.n_main, self.n_layer = n_main, n_main + n_mtp
+        full = [t == 'full_attention' for t in c['layer_types']] + [True] * n_mtp   # the MTP layer: full attention
+        self.full = full
+        self.ple_layers = [i - 1 for i in c['ple_layer_ids']]
+        rope = c['rope_parameters']
+        ple = f'model.language_model.layers.{self.ple_layers[0]}.ple.ple_embedding.'
+        ints = lambda name: list(struct.unpack('<%dq' % (len(self.st.read(name)) // 8), self.st.read(name)))  # noqa: E731
+        # the n-gram table: shards of exl3_ngram_trellis rows (exllamav3's ngram_codec.py)
+        shards = sorted((n for n in self.st.where if n.startswith(ple + 'ngram_embedding.shard_') and n.endswith('.trellis')),
+                        key=lambda n: int(n.rsplit('.shard_', 1)[1].split('.')[0]))
+        if len(shards) != c['split_ngram_parts']:
+            raise SystemExit(f'{directory}: {len(shards)} n-gram shards, config.json says {c["split_ngram_parts"]} '
+                             f'(the table is ngram_embedding.safetensors)')
+        meta = self.ngram_meta(shards[0])
+        self.ngram_k = int(meta.get('K', 0))
+        words = self.st.info(shards[0])['shape'][1]
+        self.ple_dim = int(meta.get('row_dim', (words - 1) * 16 // max(self.ngram_k, 1)))
+        if meta.get('format') != 'exl3_ngram_trellis' or meta.get('codebook') != 'mul1' or not 1 <= self.ngram_k <= 8 \
+                or words != 1 + self.ple_dim * self.ngram_k // 16:
+            raise SystemExit(f'{directory}: the n-gram table is {meta}, not exl3_ngram_trellis mul1 K 1..8 rows')
+        self.shards = shards
+        self.ngram_rows = sum(self.st.info(s)['shape'][0] for s in shards)
+        self.ngram_bias = ple + 'ngram_embedding.head_bias'
+
+        vocab = {**tok['model']['vocab'], **{t['content']: t['id'] for t in tok['added_tokens']}}
+        n_vocab = c['vocab_size']
+        rev = {i: t for t, i in vocab.items()}
+        added = {t['id'] for t in tok['added_tokens']}
+        tokens = [rev.get(i, f'[PAD{i}]') for i in range(n_vocab)]
+        types = [TOKEN_UNUSED if i not in rev else TOKEN_CONTROL if i in added else TOKEN_NORMAL for i in range(n_vocab)]
+        merges = [m if isinstance(m, str) else ' '.join(m) for m in tok['model']['merges']]
+        eos = vocab[tcfg['eos_token']] if isinstance(tcfg.get('eos_token'), str) else c['eos_token_id']
+        pad = vocab[tcfg['pad_token']] if isinstance(tcfg.get('pad_token'), str) else None
+
+        U, I, F, B, Q = 4, 5, 6, 7, 10
+        kv = [kv_str('general.architecture', a), kv_str('general.type', 'model')]
+        if 'top_k' in gen:
+            kv.append(kv_num('general.sampling.top_k', I, gen['top_k']))
+        if 'top_p' in gen:
+            kv.append(kv_num('general.sampling.top_p', F, gen['top_p']))
+        if 'temperature' in gen:
+            kv.append(kv_num('general.sampling.temp', F, gen['temperature']))
+        kv += [kv_str('general.name', os.path.basename(os.path.normpath(directory))),
+               kv_num(f'{a}.block_count', U, self.n_layer),
+               kv_num(f'{a}.context_length', U, c['max_position_embeddings']),
+               kv_num(f'{a}.embedding_length', U, c['hidden_size']),
+               kv_num(f'{a}.attention.head_count', U, c['num_attention_heads']),
+               kv_num(f'{a}.attention.head_count_kv', U, c['num_key_value_heads']),
+               kv_nums(f'{a}.rope.dimension_sections', I, list(rope.get('mrope_section', [11, 11, 10])) + [0]),
+               kv_num(f'{a}.rope.freq_base', F, rope['rope_theta']),
+               kv_num(f'{a}.attention.layer_norm_rms_epsilon', F, c['rms_norm_eps']),
+               kv_num(f'{a}.expert_count', U, c['num_experts']),
+               kv_num(f'{a}.expert_used_count', U, c['num_experts_per_tok']),
+               kv_num(f'{a}.attention.key_length', U, c['head_dim']),
+               kv_num(f'{a}.attention.value_length', U, c['head_dim']),
+               kv_num(f'{a}.expert_feed_forward_length', U, c['moe_intermediate_size']),
+               kv_num(f'{a}.expert_shared_feed_forward_length', U, c['shared_expert_intermediate_size']),
+               kv_num(f'{a}.nextn_predict_layers', U, n_mtp),
+               kv_num(f'{a}.ssm.conv_kernel', U, c['linear_conv_kernel_dim']),
+               kv_num(f'{a}.ssm.state_size', U, c['linear_key_head_dim']),
+               kv_num(f'{a}.ssm.group_count', U, c['linear_num_key_heads']),
+               kv_num(f'{a}.ssm.time_step_rank', U, c['linear_num_value_heads']),
+               kv_num(f'{a}.ssm.inner_size', U, c['linear_value_head_dim'] * c['linear_num_value_heads']),
+               kv_nums(f'{a}.attention.recurrent_layers', B, [not f for f in full]),
+               kv_num(f'{a}.full_attention_interval', U, c.get('full_attention_interval', 4)),
+               kv_num(f'{a}.rope.dimension_count', U, int(c['head_dim'] * rope.get('partial_rotary_factor', c.get('partial_rotary_factor', 0.25)))),
+               kv_num(f'{a}.hyper_connection.count', U, c['hc_count']),
+               kv_num(f'{a}.hyper_connection.low_rank', U, c['hc_lowrank']),
+               kv_num(f'{a}.attention.indexer.head_count', U, c['indexer_n_heads']),
+               kv_num(f'{a}.attention.indexer.key_length', U, c['indexer_head_dim']),
+               kv_num(f'{a}.attention.indexer.top_k', U, c['indexer_budget']),
+               kv_nums(f'{a}.attention.compress_ratios', I, [c['indexer_compress_ratio'] if f else 0 for f in full]),
+               kv_nums(f'{a}.ple.layers', I, self.ple_layers),
+               kv_num(f'{a}.ple.ngram_size', U, c['ngram_size']),
+               kv_num(f'{a}.ple.heads_per_ngram', U, c['heads_per_ngram']),
+               kv_num(f'{a}.ple.conv_kernel', U, c['ple_conv_kernel_size']),
+               kv_num(f'{a}.ple.eos_token_id', U, c['eos_token_id'][-1] if isinstance(c['eos_token_id'], list) else c['eos_token_id'])]
+        if cfg.get('image_token_id') is not None:
+            kv.append(kv_num(f'{a}.ple.image_token_id', U, cfg['image_token_id']))
+        kv += [kv_num(f'{a}.embedding_length_per_layer_input', U, self.ple_dim),
+               kv_nums(f'{a}.ple.layer_multipliers', Q, ints(ple + 'layer_multipliers')),
+               kv_nums(f'{a}.ple.head_offsets', Q, ints(ple + 'ngram_heads_offsets')),
+               kv_nums(f'{a}.ple.head_vocab_sizes', Q, ints(ple + 'ngram_heads_vocab_sizes')),
+               kv_str('tokenizer.ggml.model', 'gpt2'), kv_str('tokenizer.ggml.pre', self.PRE[a]),
+               kv_strs('tokenizer.ggml.tokens', tokens), kv_nums('tokenizer.ggml.token_type', I, types),
+               kv_strs('tokenizer.ggml.merges', merges),
+               kv_num('tokenizer.ggml.eos_token_id', U, eos)]
+        if pad is not None:
+            kv.append(kv_num('tokenizer.ggml.padding_token_id', U, pad))
+        kv += [kv_num('tokenizer.ggml.add_bos_token', B, bool(tcfg.get('add_bos_token', False))),
+               kv_num('tokenizer.ggml.add_eos_token', B, bool(tcfg.get('add_eos_token', False)))]
+        if template:
+            kv.append(kv_str('tokenizer.chat_template', template))
+        kv += [kv_num('tokenizer.ggml.clean_spaces', B, bool(tcfg.get('clean_up_tokenization_spaces', False))),
+               kv_num('general.quantization_version', U, 2)]
+        self.kv = kv
+        self.tensors, self.make = self.plan()
+
+    def get(self, key, default=None):
+        for k, _, _, v in self.kv:
+            if k == key:
+                return v
+        return default
+
+    def ngram_meta(self, shard):
+        path = self.st.where[shard][0]
+        with open(path, 'rb') as f:
+            n, = struct.unpack('<Q', f.read(8))
+            return json.loads(f.read(n)).get('__metadata__', {})
+
+    def plan(self):
+        """The output's tensors (name, GGUF dims, type, None) and, for the ones made here, a function streaming their
+        bytes; the EXL3 ones' type is a placeholder (main() plans them)."""
+        c, st = self.cfg, self.st
+        E, HC, LR, NE = c['hidden_size'], c['hc_count'], c['hc_lowrank'], c['num_experts']
+        HD = E * HC
+        nk, nv, dk, dv = (c[k] for k in ('linear_num_key_heads', 'linear_num_value_heads', 'linear_key_head_dim',
+                                         'linear_value_head_dim'))
+        r = nv // nk
+        tiled = [(h % nk) * r + h // nk for h in range(nv)]   # llama.cpp's value head h = the checkpoint's tiled[h]
+        out, make = [], {}
+
+        def add(name, dims, ttype, fn=None):
+            out.append((name, dims, ttype, None))
+            if fn:
+                make[name] = fn
+
+        def raw(name, shape=None):
+            info = st.info(name)
+            if shape is not None and info['shape'] != shape:
+                raise SystemExit(f'{name} is {info["shape"]}, expected {shape}')
+            return st.read(name)
+
+        def heads(buf, unit):   # pieces of `unit` bytes in value-head order
+            return reorder(buf, unit, tiled)
+
+        def vec_f32(name, n, plus=0.0, fix=None):
+            def fn():
+                v = floats_of_bf16(raw(name))
+                if len(v) != n:
+                    raise SystemExit(f'{name} has {len(v)} values, expected {n}')
+                if fix:
+                    v = fix(v)
+                yield f32s([x + plus for x in v])
+            return fn
+
+        def mat_f32(name, shape):
+            return lambda: iter([bf16_rows(raw(name, shape))])
+
+        def mat_bf16(*parts):   # BF16 matrices' rows as they are, the parts' rows one after the other
+            return lambda: iter([b''.join(raw(n, s) for n, s in parts)])
+
+        def norm(name, n):   # llama.cpp: every norm but the gated delta net's is stored + 1 (Qwen's zero-centred gammas)
+            return vec_f32(name, n, 0.0 if name.endswith('linear_attn.norm.weight') else 1.0)
+
+        def hc(prefix, il, mixer, kind):
+            down, up, nrm = (f'{mixer}.input_mix_weight_down.weight', f'{mixer}.input_mix_weight_up.weight',
+                             f'{mixer}.hc_norm.weight')
+            if kind == 'head':
+                add(f'{prefix}_down.weight', [HD, LR], TYPE_BF16, mat_bf16((down, [LR, HD])))
+                add(f'{prefix}_norm.weight', [HD], TYPE_F32, norm(nrm, HD))
+                add(f'{prefix}_up.weight', [LR, HD], TYPE_BF16, mat_bf16((up, [HD, LR])))
+                return
+            inject = f'{mixer}.block_inject_weight.weight'
+            add(f'{prefix}_down_inject.weight', [HD, LR + HC], TYPE_BF16, mat_bf16((down, [LR, HD]), (inject, [HC, HD])))
+            add(f'{prefix}_norm.weight', [HD], TYPE_F32, norm(nrm, HD))
+            add(f'{prefix}_up.weight', [LR, HD], TYPE_BF16, mat_bf16((up, [HD, LR])))
+
+        X = -1   # placeholder type: main() plans the EXL3 tensors
+        add('token_embd.weight', [E, c['vocab_size']], TYPE_BF16,
+            mat_bf16(('model.language_model.embed_tokens.weight', [c['vocab_size'], E])))
+        add('per_layer_token_embd.weight', [self.ple_dim, self.ngram_rows], TYPE_NGRAM_BASE + self.ngram_k, self.ngram_table)
+        add('per_layer_token_embd.bias', [self.ple_dim, st.info(self.ngram_bias)['shape'][0]], TYPE_F32, self.ngram_bias_f32)
+        for il in range(self.n_layer):
+            mtp = il >= self.n_main
+            p = f'mtp.layers.{il - self.n_main}.' if mtp else f'model.language_model.layers.{il}.'
+            b = f'blk.{il}.'
+            add(b + 'ffn_gate_inp.weight', [E, NE], TYPE_F32, mat_f32(p + 'mlp.gate.weight', [NE, E]))
+            add(b + 'ffn_gate_inp_shexp.weight', [E], TYPE_F32, vec_f32(p + 'mlp.shared_expert_gate.weight', E))
+            hc(b + 'hc_attn', il, p + 'attn_hyper_connection', 'block')
+            hc(b + 'hc_ffn', il, p + 'mlp_hyper_connection', 'block')
+            for w, dims in (('gate', [E, c['moe_intermediate_size'], NE]), ('up', [E, c['moe_intermediate_size'], NE]),
+                            ('down', [c['moe_intermediate_size'], E, NE])):
+                add(f'{b}ffn_{w}_exps.weight', dims, X)
+            S = c['shared_expert_intermediate_size']
+            add(b + 'ffn_gate_shexp.weight', [E, S], X)
+            add(b + 'ffn_up_shexp.weight', [E, S], X)
+            add(b + 'ffn_down_shexp.weight', [S, E], X)
+            if self.full[il]:
+                Q, KV, hd = c['num_attention_heads'], c['num_key_value_heads'], c['head_dim']
+                add(b + 'attn_q.weight', [E, 2 * Q * hd], X)   # q | its output gate
+                add(b + 'attn_k.weight', [E, KV * hd], X)
+                add(b + 'attn_v.weight', [E, KV * hd], X)
+                add(b + 'attn_output.weight', [Q * hd, E], X)
+                add(b + 'attn_q_norm.weight', [hd], TYPE_F32, norm(p + 'self_attn.q_norm.weight', hd))
+                add(b + 'attn_k_norm.weight', [hd], TYPE_F32, norm(p + 'self_attn.k_norm.weight', hd))
+                ih, idim = c['indexer_n_heads'], c['indexer_head_dim']
+                fused = p + 'self_attn.indexer.index_qk_proj'
+                if fused + '.trellis' in st.where:   # EXL3: one matrix, q | k, split by the engine at load
+                    add(b + 'indexer.qk_proj.weight', [E, (ih + 1) * idim], X)
+                else:   # BF16: split here, as llama.cpp does
+                    w = raw(fused + '.weight', [(ih + 1) * idim, E])
+                    q = ih * idim * E * 2
+                    add(b + 'indexer.q_proj.weight', [E, ih * idim], TYPE_BF16, (lambda w=w, q=q: iter([w[:q]])))
+                    add(b + 'indexer.k_proj.weight', [E, idim], TYPE_BF16, (lambda w=w, q=q: iter([w[q:]])))
+                add(b + 'indexer.q_norm.weight', [idim], TYPE_F32, norm(p + 'self_attn.indexer.q_layernorm.weight', idim))
+                add(b + 'indexer.k_norm.weight', [idim], TYPE_F32, norm(p + 'self_attn.indexer.k_layernorm.weight', idim))
+            else:
+                la = p + 'linear_attn.'
+                add(b + 'attn_qkv_gate.weight', [E, 2 * nk * dk + 2 * nv * dv], X)
+                add(b + 'ssm_out.weight', [nv * dv, E], X)
+                add(b + 'ssm_a', [nv], TYPE_F32,
+                    vec_f32(la + 'A_log', nv, fix=lambda v: [-math.exp(v[j]) for j in tiled]))
+                add(b + 'ssm_dt.bias', [nv], TYPE_F32, vec_f32(la + 'dt_bias', nv, fix=lambda v: [v[j] for j in tiled]))
+                add(b + 'ssm_norm.weight', [dv], TYPE_F32, norm(la + 'norm.weight', dv))
+                qk = 2 * nk * dk
+
+                def conv(la=la, qk=qk):   # [channels, 1, K] -> [K, channels] floats; the value channels' heads tiled
+                    v = bf16_rows(raw(la + 'conv1d.weight'))
+                    kk = c['linear_conv_kernel_dim'] * 4
+                    yield v[:qk * kk] + reorder(v[qk * kk:], dv * kk, tiled)
+                add(b + 'ssm_conv1d.weight', [c['linear_conv_kernel_dim'], qk + nv * dv], TYPE_F32, conv)
+                add(b + 'ssm_beta_alpha.weight', [E, 2 * nv], TYPE_BF16,
+                    (lambda la=la: iter([heads(raw(la + 'in_proj_b.weight', [nv, E]), 2 * E) +
+                                         heads(raw(la + 'in_proj_a.weight', [nv, E]), 2 * E)])))
+            if il in self.ple_layers:
+                pl = p + 'ple.'
+                K = c['ple_conv_kernel_size']
+                add(b + 'ple_conv1d.weight', [K, HD], TYPE_F32, mat_f32(pl + 'conv1d.weight', [HD, 1, K]))
+                add(b + 'ple_key.weight', [c['ple_embed_dim'], HD], TYPE_BF16, mat_bf16((pl + 'key_proj.weight', [HD, c['ple_embed_dim']])))
+                add(b + 'ple_value.weight', [c['ple_embed_dim'], E], TYPE_BF16, mat_bf16((pl + 'value_proj.weight', [E, c['ple_embed_dim']])))
+                for n in ('norm_conv', 'norm_key', 'norm_query'):
+                    add(f'{b}ple_{n}.weight', [HD], TYPE_F32, norm(f'{pl}{n}.weight', HD))
+            if mtp:   # the MTP layer's own: eh_proj = fc_embedding | fc_hidden (the engine's input: enorm(e) | hnorm(h))
+                def eh():
+                    fe, fh = raw('mtp.fc_embedding.weight', [E, E]), raw('mtp.fc_hidden.weight', [E, E])
+                    yield b''.join(fe[o * 2 * E:(o + 1) * 2 * E] + fh[o * 2 * E:(o + 1) * 2 * E] for o in range(E))
+                add(b + 'nextn.eh_proj.weight', [2 * E, E], TYPE_BF16, eh)
+                add(b + 'nextn.enorm.weight', [E], TYPE_F32, norm('mtp.pre_fc_norm_embedding.weight', E))
+                add(b + 'nextn.hnorm.weight', [HD], TYPE_F32, norm('mtp.pre_fc_norm_hidden.weight', HD))
+                hc(b + 'nextn.hc_head', il, 'mtp.hyper_connection_mixer', 'head')
+        hc('output_hc', None, 'model.language_model.hyper_connection_mixer', 'head')
+        add('output.weight', [E, c['vocab_size']], X)
+        return out, make
+
+    def ngram_table(self):
+        """The n-gram table's rows, shard after shard (each shard's rows are contiguous: 2 + 16 K bytes a row)."""
+        for s in self.shards:
+            path, base, info = self.st.where[s]
+            a, b = info['data_offsets']
+            with open(path, 'rb') as f:
+                f.seek(base + a)
+                left = b - a
+                while left:
+                    chunk = f.read(min(left, 64 << 20))
+                    if not chunk:
+                        raise SystemExit(f'{path}: short read in {s}')
+                    left -= len(chunk)
+                    yield chunk
+
+    def ngram_bias_f32(self):
+        """The per-head bias of the n-gram rows (F16 [heads, row]) as F32."""
+        raw = self.st.read(self.ngram_bias)
+        yield f32s(list(struct.unpack('<%de' % (len(raw) // 2), raw)))
+
+    def tensor_size(self, name, dims, ttype):
+        if ttype == TYPE_F32:
+            n = 1
+            for d in dims:
+                n *= d
+            return 4 * n
+        if ttype == TYPE_BF16:
+            n = 1
+            for d in dims:
+                n *= d
+            return 2 * n
+        if ttype >= TYPE_NGRAM_BASE:
+            return dims[1] * (2 + 16 * (ttype - TYPE_NGRAM_BASE) * dims[0] // 128)
+        raise SystemExit(f'{name}: no size for type {ttype}')
+
+
 EXPERT = re.compile(r'^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$')
 # --dense: a main layer's linears from the EXL3 quant, the GGUF tensor's rows the EXL3 parts' stacked
 DENSE_PARTS = {
@@ -183,6 +557,7 @@ DENSE_PARTS = {
     'attn_output': ['self_attn.o_proj'],
     'ffn_gate_shexp': ['mlp.shared_expert.gate_proj'], 'ffn_up_shexp': ['mlp.shared_expert.up_proj'],
     'ffn_down_shexp': ['mlp.shared_expert.down_proj'],
+    'indexer.qk_proj': ['self_attn.indexer.index_qk_proj'],   # q | k in one EXL3 matrix: the engine splits it at load
 }
 
 
@@ -200,7 +575,8 @@ ARCHS = {
 
 
 def dense_re(spec):
-    return re.compile(r'^blk\.(\d+)\.(' + '|'.join(sorted(spec['dense'], key=len, reverse=True)) + r')\.weight$')
+    return re.compile(r'^blk\.(\d+)\.(' + '|'.join(re.escape(x) for x in sorted(spec['dense'], key=len, reverse=True)) +
+                      r')\.weight$')
 
 
 def exl3_prefix(spec, layer, n_main):
@@ -329,8 +705,8 @@ def link_beside(sp, path):
 
 
 def reuse_find(directory, fn):
-    """A file of another output in directory with fn's layers and hash, or None."""
-    suffix = fn[fn.index('.experts-L'):]
+    """A file of another output in directory with fn's layers (or n-gram table) and hash, or None."""
+    suffix = fn[fn.index('.experts-L'):] if '.experts-L' in fn else fn[fn.index('.ngram.'):]
     for other in sorted(os.listdir(directory)):
         if other.endswith(suffix):
             return os.path.join(directory, other)
@@ -466,11 +842,12 @@ def report(g, a, plan, rates, n_main, promoted):
     gib = lambda b: b / 2**30   # noqa: E731
     kinds = {}
     for name, dims, ttype, size, src in plan:
-        k = 'EXL3 experts' if src[0] == 'exl3' else 'EXL3 linears' if src[0] in ('dense', 'head') else 'kept from the GGUF'
+        k = ('EXL3 experts' if src[0] == 'exl3' else 'EXL3 linears' if src[0] in ('dense', 'head') else
+             'from the checkpoint' if src[0] == 'gen' else 'kept from the GGUF')
         n, b = kinds.get(k, (0, 0))
         kinds[k] = (n + 1, b + size)
     total = sum(p[3] for p in plan)
-    print(f'source  {a.gguf} ({g.get("general.architecture")}, {n_main} main layers, {gib(g.size):.2f} GiB)')
+    print(f'source  {a.gguf or a.exl3} ({g.get("general.architecture")}, {n_main} main layers, {gib(g.size):.2f} GiB)')
     print(f'EXL3    {a.exl3}')
     for rule in rules_text(a):
         print(f'        promoted: {rule}')
@@ -634,7 +1011,8 @@ def main():
     ap.add_argument('--split', type=int, metavar='N', help=f'write the experts as N files of consecutive layers (default {SPLIT_DEFAULT}; '
                                                             f'0: one standard numbered GGUF)')
     ap.add_argument('--reuse', metavar='DIR', help='with --split: link experts files of the same hash from DIR')
-    ap.add_argument('--gguf', help='the GGUF (its first shard, for a split model)')
+    ap.add_argument('--gguf', help='a GGUF of the model (its first shard, for a split model) to take the metadata and the '
+                                   'tensors not taken from EXL3 from; without it, everything comes from --exl3\'s checkpoint')
     ap.set_defaults(promote=None)   # a recipe's "promote" rules
     ap.add_argument('--exl3',
                     help='the EXL3 model\'s directory (its .safetensors): the routed experts, and the parts below given no '
@@ -660,7 +1038,7 @@ def main():
         return disk(a.disk)
     if a.recipe:
         load_recipe(a, a.recipe)
-    missing = [f'--{k}' for k in ('gguf', 'exl3', 'out') if not getattr(a, k)]
+    missing = [f'--{k}' for k in ('exl3', 'out') if not getattr(a, k)]
     if missing:
         raise SystemExit(f'{", ".join(missing)} needed (on the command line or in --recipe)')
     if a.split is None:
@@ -684,7 +1062,13 @@ def main():
         rules.append((x['donor'], rate_set(x['rates'], 'promote rates'),
                       layer_set(x['layers'], 'promote layers') if x.get('layers') else None))
 
-    g = Gguf(a.gguf)
+    if a.gguf:
+        g = Gguf(a.gguf)
+    else:   # the checkpoint alone: its linears, head and MTP layer are EXL3 (another directory's if one is given)
+        g = Repo(a.exl3)
+        for key in ('dense', 'head', 'mtp'):
+            if getattr(a, key) is None:
+                setattr(a, key, '')
     arch = g.get('general.architecture')
     if arch not in ARCHS:
         raise SystemExit(f'{a.gguf}: architecture {arch}; this tool knows {", ".join(sorted(ARCHS))} (ARCHS)')
@@ -771,6 +1155,12 @@ def main():
             if len(set(k2s)) > 1:   # experts of their own rates: back to back at their sizes, the rates in a KV
                 rates[name] = k2s
             plan.append((name, dims, TYPE_EXL3_BASE + max(k2s), size, ('exl3', layer, which, k, n, srcs)))
+        elif isinstance(g, Repo):
+            if name not in g.make:
+                raise SystemExit(f'{name}: the checkpoint has it as EXL3, and no option takes it')
+            if a.engram and name.startswith('per_layer_token_embd.'):
+                continue   # --engram's table in its place
+            plan.append((name, dims, ttype, g.tensor_size(name, dims, ttype), ('gen', name)))
         else:
             off, size = g.tensor_bytes(i)
             plan.append((name, dims, ttype, size, ('copy', off)))
@@ -817,12 +1207,22 @@ def main():
         n_files = min(a.split, n_layer)   # a file holds one layer at least
         for gi in range(n_files):
             lo, hi = layers[gi * n_layer // n_files], layers[(gi + 1) * n_layer // n_files - 1]
-            ents = [p for p in plan if p[4][0] == 'exl3' and lo <= p[4][1] <= hi]
+            # by layer, then gate, up, down: one order whatever the source's tensor order, so outputs made with and
+            # without --gguf share a file of the same experts
+            ents = sorted((p for p in plan if p[4][0] == 'exl3' and lo <= p[4][1] <= hi),
+                          key=lambda p: (p[4][1], ('gate', 'up', 'down').index(p[4][2])))
             desc = [FORMAT, align, [(nm, dims, tt, sz, src[1], src[2],
-                                     [(srcs.ident, k2) for srcs, k2 in zip(src[5], rates.get(nm) or [tt - TYPE_EXL3_BASE] * n_expert)])
+                                     [(srcs.ident_of(exl3_prefix(spec, src[1], n_main) + '.mlp.experts.'), k2)
+                                      for srcs, k2 in zip(src[5], rates.get(nm) or [tt - TYPE_EXL3_BASE] * n_expert)])
                                     for nm, dims, tt, sz, src in ents]]
             key = hashlib.sha256(json.dumps(desc).encode()).hexdigest()[:12]
             files.append((f'{stem}.experts-L{lo:02d}-L{hi:02d}.{key}.gguf', ents, key))
+        table = [p for p in plan if p[0] == 'per_layer_token_embd.weight' and p[4][0] == 'gen']
+        if table:   # the checkpoint's n-gram table: a file of its own, kept across rebuilds under the hash of its source
+            desc = [FORMAT, align, table[0][:4], [x for x in g.st.ident[1:] if x[0] in
+                                                  {os.path.basename(g.st.where[s][0]) for s in g.shards}]]
+            key = hashlib.sha256(json.dumps(desc).encode()).hexdigest()[:12]
+            files.append((f'{stem}.ngram.{key}.gguf', table, key))
         n_src = g.get('split.count') or 1
         if n_src > 1:
             m = re.match(r'^(.*)-00001-of-(\d{5})\.gguf$', a.gguf)
@@ -831,7 +1231,14 @@ def main():
             for i in range(2, n_src + 1):
                 sp = f'{m.group(1)}-{i:05d}-of-{m.group(2)}.gguf'
                 linked.append((sp, os.path.basename(sp)))
-        if a.engram:   # the table's file in place of the source shard that holds it
+        if a.engram and isinstance(g, Repo):   # a table file in place of the checkpoint's own
+            e = Gguf(a.engram)
+            got = next((t for t in e.tensors if t[0] == 'per_layer_token_embd.weight'), None)
+            if got is None or got[1][1] != g.ngram_rows or len(e.tensors) != 1:
+                raise SystemExit(f'--engram: {a.engram} is not a per_layer_token_embd.weight file of one tensor of '
+                                 f'{g.ngram_rows} rows')
+            linked.append((a.engram, os.path.basename(a.engram)))
+        elif a.engram:   # the table's file in place of the source shard that holds it
             table = 'per_layer_token_embd.weight'
             at = [i for i, (sp, _) in enumerate(linked) if any(t[0] == table for t in Gguf(sp).tensors)]
             if not at:
@@ -873,7 +1280,8 @@ def main():
         return 0
 
     if not a.verify:   # the disk must hold what is written (an output written again keeps its old copy until the new one is whole)
-        need = sum(p[3] + align for p in plan if not (a.split and p[4][0] == 'exl3')) + (64 << 20)
+        in_files = {p[0] for _, ents, _ in files for p in ents}
+        need = sum(p[3] + align for p in plan if p[0] not in in_files) + (64 << 20)
         need += sum(sum(p[3] + align for p in ents) for fn, ents, _ in files
                     if not os.path.exists(os.path.join(out_dir, fn)) and not (a.reuse and reuse_find(a.reuse, fn)))
         os.makedirs(out_dir, exist_ok=True)
@@ -895,7 +1303,14 @@ def main():
         """One tensor's bytes into o."""
         name, dims, ttype, size, src = entry
         say = (lambda *x, **k: None) if quiet else print   # noqa: E731
-        if src[0] == 'copy':
+        if src[0] == 'gen':
+            left = size
+            for chunk in g.make[name]():
+                o.write(chunk)
+                left -= len(chunk)
+            if left:
+                raise SystemExit(f'{name}: made {size - left} bytes, planned {size}')
+        elif src[0] == 'copy':
             g.f.seek(g.data_start + src[1])
             left = size
             while left:
@@ -988,16 +1403,17 @@ def main():
         own = [kv_str('strata.exl3.key', key)]
         if align != ALIGN_DEFAULT:
             own.insert(0, ('general.alignment', 4, struct.pack('<I', align), align))
-        emit(path, own, ents, pad_last=True)
+        emit(path, own, ents, pad_last=all(p[4][0] == 'exl3' for p in ents))
         wrote += sum(p[3] for p in ents)
         print(f'wrote {fn}')
     for sp, nm in linked:
         if link_beside(sp, os.path.join(out_dir, nm)):
             print(f'linked {nm}')
     names = [fn for fn, _, _ in files] + [nm for _, nm in linked]
-    first = [p for p in plan if p[4][0] != 'exl3']
+    in_files = {p[0] for _, ents, _ in files for p in ents}
+    first = [p for p in plan if p[0] not in in_files]
     emit(a.out, kv + [kv_strs('strata.split.files', names)] + tail, first)
-    old = re.compile(re.escape(stem) + r'\.experts-L\d+-L\d+\.[0-9a-f]{12}\.gguf$')
+    old = re.compile(re.escape(stem) + r'\.(experts-L\d+-L\d+|ngram)\.[0-9a-f]{12}\.gguf$')
     for fn in sorted(os.listdir(out_dir)):
         if old.match(fn) and fn not in names:
             os.remove(os.path.join(out_dir, fn))
