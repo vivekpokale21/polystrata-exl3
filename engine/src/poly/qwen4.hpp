@@ -942,6 +942,8 @@ private:
     std::vector<uint64_t> ple_mult_, ple_offsets_, ple_vocab_sizes_;
     const uint8_t* ple_table_ = nullptr;   ///< the mapped table, only when the rows are not read from disk
     uint32_t ple_type_ = 0;
+    std::vector<float> ple_bias_;          ///< an EXL3 n-gram table's per-head bias, [head][ple_head_dim_]; else empty
+    void ple_row_to_floats(int h, const uint8_t* src, float* dst) const;
     size_t ple_row_bytes_ = 0;
     uint64_t ple_table_rows_ = 0;
     size_t ple_table_bytes_ = 0;   ///< the table's bytes in its file

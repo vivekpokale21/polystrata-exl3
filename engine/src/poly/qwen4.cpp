@@ -1253,6 +1253,15 @@ void Qwen4::load_geometry() {
             const int bv = type_block_values(ple_type_);
             need(bv > 0 && ple_head_dim_ % bv == 0, "ple_head_dim not divisible by block size");
         }
+        ple_bias_.clear();
+        if (strata::kernels::exl3::ngram_type((int) ple_type_)) {   // its per-head bias: F32 [ple_head_dim_, heads]
+            const TensorInfo* bt = gg_->find("per_layer_token_embd.bias");
+            need(bt != nullptr && bt->type == kTypeF32 && bt->shape.size() == 2 && (int) bt->shape[0] == ple_head_dim_ &&
+                     (int) bt->shape[1] == ple_n_heads_ && gg_->payload(*bt) == (size_t) ple_dim_ * sizeof(float),
+                 "an EXL3 n-gram per_layer_token_embd needs per_layer_token_embd.bias, F32 [ple_head_dim, heads]");
+            ple_bias_.resize((size_t) ple_dim_);
+            std::memcpy(ple_bias_.data(), gg_->data(*bt), (size_t) ple_dim_ * sizeof(float));
+        }
         for (int i = 0; i < ple_n_heads_; ++i)
             need(ple_offsets_[(size_t) i] + ple_vocab_sizes_[(size_t) i] <= ple_table_rows_,
                  "ple head offset + vocab_size exceeds per_layer_token_embd rows");
@@ -6213,6 +6222,15 @@ bool Qwen4::gr_no_xn(const GrWeights& w) const {
 
 // ---- PLE N-gram Engram (blk.1) ----
 
+/// Head h's row of the PLE table as floats: its type's values, plus the head's bias for an EXL3 n-gram table.
+void Qwen4::ple_row_to_floats(int h, const uint8_t* src, float* dst) const {
+    type_to_floats(ple_type_, src, dst, ple_head_dim_);
+    if (!ple_bias_.empty()) {
+        const float* b = ple_bias_.data() + (size_t) h * (size_t) ple_head_dim_;
+        for (int i = 0; i < ple_head_dim_; ++i) dst[i] += b[i];
+    }
+}
+
 void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal, bool upload_gpu) {
     if (!has_ple_ || !runs(ple_layer_) || n <= 0) return;
     if (ple_inflight_) {
@@ -6411,7 +6429,7 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
                     for (int h = 0; h < ple_n_heads_; ++h) {
                         const uint8_t* src =
                             ple_window_row_ptr(w, ple_global_.hot, ple_row_bytes_, ple_n_heads_, sub_off, t, h);
-                        type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
+                        ple_row_to_floats(h, src, dst + (size_t) h * (size_t) ple_head_dim_);
                     }
                 };
                 if (n >= 4 && gather) gather->run(n, dequant_win);
@@ -6442,7 +6460,7 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
                         for (int h = 0; h < ple_n_heads_; ++h) {
                             const uint8_t* src =
                                 ple_window_row_ptr(*w, ple_global_.hot, ple_row_bytes_, ple_n_heads_, sub_off, t, h);
-                            type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
+                            ple_row_to_floats(h, src, dst + (size_t) h * (size_t) ple_head_dim_);
                         }
                     };
                     if (seg_n >= 4 && gather) gather->run(seg_n, dequant_seg);
@@ -6663,7 +6681,7 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
                 const uint32_t* tslots = slots.data() + (size_t) t * (size_t) ple_n_heads_;
                 for (int h = 0; h < ple_n_heads_; ++h) {
                     const uint8_t* src = mmap_raw.data() + (size_t) tslots[h] * ple_row_bytes_;
-                    type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
+                    ple_row_to_floats(h, src, dst + (size_t) h * (size_t) ple_head_dim_);
                 }
             };
             if (n >= 4 && gather) gather->run(n, dequant_mmap_dedup);
@@ -6681,7 +6699,7 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
                     const uint8_t* src = ple_direct_
                                              ? h_ple_raw_ + ((size_t) t * (size_t) ple_n_heads_ + (size_t) h) * ple_row_bytes_
                                              : ple_table_ + (size_t) idx[h] * ple_row_bytes_;
-                    type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
+                    ple_row_to_floats(h, src, dst + (size_t) h * (size_t) ple_head_dim_);
                 }
             };
             if (n >= 4 && gather) gather->run(n, dequant_tok);
