@@ -2,14 +2,19 @@
 // file, the dense matrices' launches, the routed experts' launches on the card, a staging round's share of experts.
 
 #include "exl3_experts.hpp"
+#if defined(STRATA_POLY_EXL3_GPU)
+#include "exl3_cpu.hpp"
+#endif
 #include "../engine.hpp"
 #include "../dense_tc.hpp"
+#include "../gguf_types.hpp"
 #include "../runtime.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace strata::poly {
@@ -276,6 +281,42 @@ void Engine::exl3_slots(const Layer& L, int il, const uint8_t* const* slot, cons
     if (!ok) throw std::runtime_error("EXL3 experts: the slots' launches were refused (layer " + std::to_string(il) + ")");
 }
 #endif
+
+std::vector<float> Engine::exl3_floats(const TensorInfo* t, int64_t n_in, int64_t n_out) const {
+    namespace X = strata::kernels::exl3;
+    std::vector<float> w;
+    if (!exl3_experts(t->type) || (int64_t) t->shape[0] != n_in || (int64_t) (t->elements() / t->shape[0]) != n_out ||
+        n_out % 128 != 0 || home(*t).get("strata.exl3.parts." + t->name) || home(*t).get("strata.exl3.rates." + t->name))
+        throw std::runtime_error(t->name + " is " + shape_of(*t) + " type " + std::to_string(t->type) +
+                                 ", expected one EXL3 matrix [" + std::to_string(n_in) + ", " + std::to_string(n_out) + "]");
+#if defined(STRATA_POLY_EXL3_GPU)
+    if (!dense_) return w;
+    const int K2 = X::gguf_K2((int) t->type);
+    if (home(*t).payload(*t) < X::gguf_bytes(n_in, n_out, K2)) throw std::runtime_error(t->name + ": short of its bytes");
+    const uint8_t* b = (const uint8_t*) home(*t).data(*t);
+    const uint16_t* suh = (const uint16_t*) (b + X::trellis_bytes(n_in, n_out, K2));
+    w.resize((size_t) n_in * (size_t) n_out);
+    strata::kernels::cpu::exl3_cpu_dequant((const uint32_t*) b, suh, suh + n_in, (int) n_in, (int) n_out, K2, w.data(),
+                                           (int) std::max(1u, std::thread::hardware_concurrency() / 2));
+    return w;
+#else
+    throw std::runtime_error(t->name + ": an EXL3 matrix needs a build with the EXL3 library (CUDA or HIP)");
+#endif
+}
+
+Dev Engine::upload_bf16(const float* w, const std::string& name, int64_t n_in, int64_t n_out) {
+    const size_t count = (size_t) n_in * (size_t) n_out, out = count * sizeof(uint16_t);
+    bf16_max_ = std::max(bf16_max_, count);
+    const Dev d{dense_ ? dense_ + dense_at_ : nullptr, kTypeBF16, (int) n_in, (int) n_out};
+    dense_at_ += pad(out) + kTail;
+    if (!dense_) return d;
+    if (dense_at_ > dense_bytes_) throw std::logic_error("the dense arena is too small for " + name);
+    if (!w) throw std::logic_error(name + ": no values to upload");
+    std::vector<uint16_t> h(count);
+    for (size_t i = 0; i < count; ++i) h[i] = bf16_of(w[i]);
+    h2d(d.p, h.data(), out);
+    return d;
+}
 
 int Engine::stage_take(const Layer& L, const int32_t* ex, int m, int count, size_t bytes) {
     if (!L.per_expert()) return std::min(count, m);

@@ -1716,8 +1716,17 @@ void Qwen4::load_layer(int il) {
         // Under --basinkv-qsa, keep the trained QSA indexer resident on trunk attention layers (il < n_layer_) only;
         // exclude the MTP draft block (blk.40) so it does not spend indexer weight/pool VRAM.
         if (B.idx_block > 0 && (!basinkv_on() || (basinkv_qsa_on() && il < n_layer_))) {
-            B.idx_q_proj = mat("indexer.q_proj.weight", n_embd_, (int64_t) idx_heads_ * idx_dim_);
-            B.idx_k_proj = mat("indexer.k_proj.weight", n_embd_, idx_dim_);
+            if (const TensorInfo* qk = tensor(il, "indexer.qk_proj.weight")) {
+                // q | k in one EXL3 matrix (an EXL3 checkpoint's index_qk_proj): as floats, its two parts as BF16
+                const int64_t nq = (int64_t) idx_heads_ * idx_dim_;
+                const std::vector<float> w = exl3_floats(qk, n_embd_, nq + idx_dim_);
+                B.idx_q_proj = upload_bf16(w.empty() ? nullptr : w.data(), blk(il, "indexer.q_proj"), n_embd_, nq);
+                B.idx_k_proj = upload_bf16(w.empty() ? nullptr : w.data() + (size_t) nq * (size_t) n_embd_,
+                                           blk(il, "indexer.k_proj"), n_embd_, idx_dim_);
+            } else {
+                B.idx_q_proj = mat("indexer.q_proj.weight", n_embd_, (int64_t) idx_heads_ * idx_dim_);
+                B.idx_k_proj = mat("indexer.k_proj.weight", n_embd_, idx_dim_);
+            }
             B.idx_q_norm = f32("indexer.q_norm.weight", idx_dim_);
             B.idx_k_norm = f32("indexer.k_norm.weight", idx_dim_);
             for (int p = 0; p < passes; ++p) {

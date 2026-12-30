@@ -14,15 +14,18 @@ constexpr int kGemmK = 256;
 // weight.  The AVX-512 and AVX2 tiers do the same FMAs in the same order: they give the same bits (the bands,
 // the split-Q pieces, the GEMM's sums and the vectorised transforms alike).
 #include "exl3_cpu.hpp"
+#include "exl3_format.hpp"
 
 #include "strata/kernels/f16_bits.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1673,6 +1676,46 @@ void exl3_cpu_band_out(const Exl3Part& m, const float* acc, float xsum, int c0, 
     for (int i = 0; i < 128; ++i) y[i] = acc[i] * ki + kz;
     had128(y);
     for (int i = 0; i < 128; ++i) y[i] *= f32_from_f16(m.svh[c0 + i]);
+}
+
+void exl3_cpu_dequant(const uint32_t* bands, const uint16_t* suh, const uint16_t* svh, int k, int n, int K2, float* w,
+                      int threads) {
+    constexpr int kChunk = 256;   // inputs a GEMM: the band's tiles decoded once for them
+    const int chunks = k / kChunk + (k % kChunk ? 1 : 0);
+    std::atomic<int> next{0};
+    auto work = [&] {
+        std::vector<float> xh((size_t) kChunk * (size_t) k), acc((size_t) kChunk * 128), x((size_t) k, 0.f), y(128);
+        std::vector<float> xsum(kChunk);
+        std::vector<const float*> xp(kChunk);
+        std::vector<float*> ap(kChunk);
+        std::vector<float> scratch(exl3_cpu_gemm_scratch() + 16);   // 64-byte aligned within
+        float* wc = (float*) (((uintptr_t) scratch.data() + 63) & ~(uintptr_t) 63);
+        for (int c; (c = next++) < chunks;) {
+            const int i0 = c * kChunk, m = std::min(kChunk, k - i0);
+            Exl3Part p;
+            p.suh = suh, p.k = k, p.n = 128, p.K2 = K2;
+            for (int j = 0; j < m; ++j) {   // input i0 + j's unit vector, rotated
+                x[(size_t) (i0 + j)] = 1.f;
+                xsum[(size_t) j] = exl3_cpu_prepare(p, x.data(), xh.data() + (size_t) j * k);
+                x[(size_t) (i0 + j)] = 0.f;
+                xp[(size_t) j] = xh.data() + (size_t) j * k;
+                ap[(size_t) j] = acc.data() + (size_t) j * 128;
+            }
+            for (int b = 0; b < n / 128; ++b) {   // a band: a k x 128 matrix in exllamav3's order
+                p.trellis = bands + (size_t) b * strata::kernels::exl3::band_words(k, K2);
+                p.svh = svh + (size_t) b * 128;
+                exl3_cpu_band_gemm(p, xp.data(), m, 0, 1, ap.data(), wc);
+                for (int j = 0; j < m; ++j) {
+                    exl3_cpu_band_out(p, ap[(size_t) j], xsum[(size_t) j], 0, y.data());
+                    for (int o = 0; o < 128; ++o) w[(size_t) (b * 128 + o) * (size_t) k + (size_t) (i0 + j)] = y[(size_t) o];
+                }
+            }
+        }
+    };
+    std::vector<std::thread> pool;
+    for (int i = 1; i < std::max(1, std::min(threads, chunks)); ++i) pool.emplace_back(work);
+    work();
+    for (auto& th : pool) th.join();
 }
 
 int exl3_cpu_x1_tier() {

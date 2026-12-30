@@ -65,6 +65,11 @@ bool exl3_cpu_band_acc_on(int tier, const Exl3Part& m, const float* const* xh, i
                           float* const* acc);
 /// ... and, with the parts' acc summed over every slice, the outputs (the codebook's affine form, H, svh).
 void exl3_cpu_band_out(const Exl3Part& m, const float* acc, float xsum, int c0, float* y);
+/// A k x n matrix in the GGUF's band-major form (exl3_format.hpp: trellis band after band, then suh, svh) as floats:
+/// w[o k + i], output o's weight of input i (y = x w), through the F32 kernels above (each input's unit vector, a GEMM
+/// a band), on `threads` threads - for a matrix the engine keeps as floats (a few, at load).
+void exl3_cpu_dequant(const uint32_t* bands, const uint16_t* suh, const uint16_t* svh, int k, int n, int K2, float* w,
+                      int threads);
 
 /// X1, the engine's CPU numerics: activations as int16 with one F32 scale per 128-input block, exact int32 products
 /// with the byte sums over 64 inputs, one F32 FMA per 64 inputs a column (in input order).  Every tier gives the same

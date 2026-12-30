@@ -372,6 +372,35 @@ void test_quantize_xh() {
           "exl3_cpu_quantize_xh rounds ties to even");
 }
 
+// exl3_cpu_dequant: x w from its floats against the band kernels' x W, for a few x (an indexer's 2048 x 640 at 6 bits,
+// and a smaller one at 2 bits)
+void test_dequant(int k, int n, int K2) {
+    std::mt19937 r(77u + (uint32_t) K2);
+    std::vector<uint8_t> blob(X::gguf_bytes(k, n, K2));
+    put_matrix(blob.data(), k, n, K2, r);
+    const C::Exl3Part m = part_of(blob.data(), k, n, K2);
+    std::vector<float> w((size_t) k * (size_t) n);
+    C::exl3_cpu_dequant(m.trellis, m.suh, m.svh, k, n, K2, w.data(), 4);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    double worst = 0;
+    for (int trial = 0; trial < 3; ++trial) {
+        std::vector<float> x((size_t) k);
+        for (auto& v : x) v = nd(r);
+        const std::vector<float> want = ref_mat(m, x.data());
+        float top = 0;
+        for (float v : want) top = std::max(top, std::fabs(v));
+        for (int o = 0; o < n; ++o) {
+            double y = 0;
+            for (int i = 0; i < k; ++i) y += (double) x[(size_t) i] * w[(size_t) o * k + i];
+            worst = std::max(worst, std::fabs(y - want[(size_t) o]) / top);
+        }
+    }
+    char what[160];
+    std::snprintf(what, sizeof what, "exl3_cpu_dequant %d x %d, K2 %d: x w vs the band kernels, worst %.1e of max |y|", k,
+                  n, K2, worst);
+    check(worst < 1e-5, what);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -384,6 +413,8 @@ int main(int argc, char** argv) {
     test_quantize_xh();
     for (int K2 : {3, 4, 6, 7, 8, 9, 13}) run(K2, inf);   // (9, 13: half rates past 4 bits)
     run(7, 7.0f);
+    test_dequant(2048, 640, 12);
+    test_dequant(1024, 512, 4);
     std::string err;
     check(!P::cpu_expert_types_ok(X::kGgufBase + 7, 23, kEmbd, kFf, err), "EXL3 gate with a GGUF down is refused");
     std::printf("poly_cpu_exl3_test: %s (%d failed)\n", g_fail ? "FAIL" : "PASS", g_fail);

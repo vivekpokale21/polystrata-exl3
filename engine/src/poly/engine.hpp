@@ -2166,6 +2166,12 @@ protected:
                float (*fix)(float) = nullptr);
     Dev upload_as(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                   float (*fix)(float));
+    /// An EXL3 matrix (one part, [n_in, n_out]) as host floats, output after output (exl3_cpu_dequant) - for a matrix
+    /// the engine keeps as floats; empty in the sizing pass (dense_ not yet allocated).  Refused without the EXL3
+    /// library.
+    std::vector<float> exl3_floats(const TensorInfo* t, int64_t n_in, int64_t n_out) const;
+    /// n_out rows of n_in host floats (null in the sizing pass) to the dense arena as BF16.
+    Dev upload_bf16(const float* w, const std::string& name, int64_t n_in, int64_t n_out);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     Dev upload_hc_fp8_pair(const TensorInfo* t1, const std::string& name1, int64_t n_out1,
                            const TensorInfo* t2, const std::string& name2, int64_t n_out2, int64_t n_in);
